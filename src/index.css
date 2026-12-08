@@ -1,0 +1,281 @@
+@import 'tailwindcss';
+
+@theme {
+  --color-void: #070b1e;
+  --color-voice-a: #ffa630;
+  --color-voice-b: #1ae0ff;
+  --color-voice-c: #ff459c;
+  --color-unison: #fff2cc;
+  --color-gold: #ffd580;
+  --color-noise: #ff3048;
+  --color-pulse: #9ce2ff;
+  --color-ink: #eef3ff;
+  --color-ink-soft: #b9c8ee;
+  --color-ink-dim: #7f93c4;
+
+  --font-display: 'Syncopate', 'Yu Gothic UI', system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, 'Cascadia Mono', Consolas, monospace;
+  --font-sans:
+    'Hiragino Kaku Gothic ProN', 'Hiragino Sans', 'Yu Gothic UI', 'BIZ UDPGothic', 'Meiryo', system-ui, sans-serif;
+
+  --animate-cta: cta 2.6s ease-in-out infinite;
+  --animate-banner: banner 2.6s cubic-bezier(0.2, 0.7, 0.2, 1) both;
+  --animate-callout: callout 0.72s cubic-bezier(0.16, 0.9, 0.3, 1) both;
+  --animate-callout-soft: callout-soft 0.5s ease-out both;
+  --animate-callout-good: callout-good 0.62s cubic-bezier(0.2, 0.8, 0.3, 1) both;
+  --animate-streak: streak 0.3s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  --animate-boss-in: boss-in 0.4s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  --animate-card-in: card-in 0.5s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  --animate-veil-in: veil-in 0.4s ease-out both;
+  --animate-rise-in: rise-in 0.7s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  --animate-hurt: hurt 0.55s ease-out both;
+  --animate-pip-lost: pip-lost 0.4s ease-out both;
+  --animate-pip-mend: pip-mend 0.5s ease-in-out infinite alternate both;
+  --animate-res-on: res-on 0.34s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  --animate-res-off: res-off 0.36s ease-out both;
+
+  @keyframes cta {
+    0%,
+    100% {
+      opacity: 0.55;
+    }
+    50% {
+      opacity: 1;
+    }
+  }
+  @keyframes banner {
+    0% {
+      opacity: 0;
+      letter-spacing: 0.9em;
+      filter: blur(6px);
+    }
+    16% {
+      opacity: 1;
+      letter-spacing: 0.5em;
+      filter: blur(0);
+    }
+    72% {
+      opacity: 1;
+      letter-spacing: 0.54em;
+    }
+    100% {
+      opacity: 0;
+      letter-spacing: 0.62em;
+      filter: blur(3px);
+    }
+  }
+  @keyframes callout {
+    0% {
+      opacity: 0;
+      transform: translate(-50%, -60%) scale(0.6);
+    }
+    18% {
+      opacity: 1;
+      transform: translate(-50%, -100%) scale(1.18);
+    }
+    45% {
+      transform: translate(-50%, -112%) scale(1);
+    }
+    100% {
+      opacity: 0;
+      transform: translate(-50%, -150%) scale(0.98);
+    }
+  }
+  @keyframes callout-soft {
+    0% {
+      opacity: 0;
+      transform: translate(-50%, -80%);
+    }
+    25% {
+      opacity: 0.7;
+    }
+    100% {
+      opacity: 0;
+      transform: translate(-50%, -120%);
+    }
+  }
+  @keyframes callout-good {
+    0% {
+      opacity: 0;
+      transform: translate(-50%, -70%) scale(0.85);
+    }
+    20% {
+      opacity: 1;
+      transform: translate(-50%, -100%) scale(1.06);
+    }
+    60% {
+      opacity: 1;
+      transform: translate(-50%, -110%) scale(1);
+    }
+    100% {
+      opacity: 0;
+      transform: translate(-50%, -135%);
+    }
+  }
+  @keyframes streak {
+    0% {
+      transform: scale(1.7);
+      filter: brightness(2);
+    }
+    100% {
+      transform: none;
+      filter: none;
+    }
+  }
+  @keyframes boss-in {
+    from {
+      opacity: 0;
+      transform: scaleX(0.4);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+  @keyframes card-in {
+    from {
+      opacity: 0;
+      transform: translateY(26px) scale(0.97);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+  @keyframes veil-in {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+  @keyframes rise-in {
+    from {
+      opacity: 0;
+      transform: translateY(14px);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+  @keyframes hurt {
+    0% {
+      opacity: 0.95;
+    }
+    100% {
+      opacity: 0;
+    }
+  }
+  @keyframes pip-mend {
+    from {
+      background-color: transparent;
+      box-shadow: none;
+    }
+    to {
+      background-color: color-mix(in srgb, var(--color-unison) 85%, transparent);
+      box-shadow: 0 0 10px var(--color-gold);
+    }
+  }
+  @keyframes res-on {
+    0% {
+      transform: scaleX(1.9);
+      filter: brightness(2.2);
+    }
+    100% {
+      transform: none;
+      filter: none;
+    }
+  }
+  @keyframes res-off {
+    0% {
+      background-color: var(--color-ink-soft);
+      transform: translateY(-2px);
+    }
+    100% {
+      transform: none;
+    }
+  }
+  @keyframes pip-lost {
+    0% {
+      transform: rotate(45deg) scale(1.9);
+      background-color: var(--color-noise);
+      box-shadow: 0 0 14px var(--color-noise);
+    }
+    100% {
+      transform: rotate(45deg) scale(1);
+    }
+  }
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  body {
+    margin: 0;
+    overflow: hidden;
+    background: var(--color-void);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+    -webkit-user-select: none;
+    overscroll-behavior: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  button {
+    cursor: pointer;
+  }
+  button:disabled {
+    cursor: default;
+  }
+  :focus-visible {
+    outline: 1px solid var(--color-unison);
+    outline-offset: 4px;
+  }
+}
+
+/* Tiny wide-tracked caption used for every HUD label. */
+@utility hud-label {
+  font-family: var(--font-display);
+  font-size: 9px;
+  font-weight: 400;
+  letter-spacing: 0.34em;
+  text-transform: uppercase;
+  color: var(--color-ink-dim);
+}
+
+/* Light that belongs to the scene: text glows in its own colour. */
+@utility glow {
+  text-shadow:
+    0 0 14px color-mix(in srgb, currentColor 55%, transparent),
+    0 0 2px color-mix(in srgb, currentColor 40%, transparent);
+}
+
+/* Callouts sit over the brightest part of the scene: a dark halo keeps them legible. */
+@utility glow-contrast {
+  text-shadow:
+    0 0 3px rgba(5, 8, 24, 0.95),
+    0 0 10px rgba(5, 8, 24, 0.85),
+    0 0 22px color-mix(in srgb, currentColor 60%, transparent);
+}
+
+@utility glow-strong {
+  text-shadow:
+    0 0 26px color-mix(in srgb, currentColor 70%, transparent),
+    0 0 8px color-mix(in srgb, currentColor 55%, transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

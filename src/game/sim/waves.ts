@@ -1,0 +1,227 @@
+import { BOSS, ENEMY_SPECS, KIND, SECTORS, STAGES, TWO_PI, type EnemyKind } from '../config';
+
+export interface SpawnEntry {
+  /** Seconds after the wave begins. */
+  t: number;
+  kind: EnemyKind;
+  /** Direction on the arena rim (radians, 0 = -Z). */
+  theta: number;
+  /** Extra distance beyond the spawn radius, so a pack arrives as a column. */
+  depth: number;
+}
+
+/** A stretch of the wave during which the noise pours in from one or two sectors of the rim. */
+export interface SectorPhase {
+  /** First and last spawn of the phase (seconds after the wave begins). */
+  t0: number;
+  t1: number;
+  /** Centre directions of the open sectors (radians, 0 = -Z). */
+  dirs: number[];
+}
+
+export interface WavePlan {
+  index: number;
+  /** 1-based stage and position inside it. */
+  stage: number;
+  waveInStage: number;
+  sectors: SectorPhase[];
+  spawns: SpawnEntry[];
+  hpMult: number;
+  speedMult: number;
+  /** Time of the last spawn. */
+  duration: number;
+  /** The boss that closes this wave, or null. */
+  boss: EnemyKind | null;
+  /** Name of the enemy kind this wave introduces, if any. */
+  intro: string | null;
+}
+
+type PackKind = 'drifter' | 'swarm' | 'splitter' | 'bastion';
+
+/** First wave each kind may appear in. */
+export const INTRO_WAVE = { swarm: 1, splitter: 2, bastion: 3 } as const;
+
+export function stageOf(wave: number): number {
+  return Math.min(STAGES.count, Math.max(1, Math.ceil(wave / STAGES.wavesPerStage)));
+}
+
+export function waveInStage(wave: number): number {
+  return ((Math.max(1, wave) - 1) % STAGES.wavesPerStage) + 1;
+}
+
+export const LAST_WAVE = STAGES.count * STAGES.wavesPerStage;
+
+function angularGap(a: number, b: number): number {
+  const d = Math.abs(a - b) % TWO_PI;
+  return d > Math.PI ? TWO_PI - d : d;
+}
+
+function pickWeighted(weights: readonly (readonly [PackKind, number])[], rand: () => number): PackKind {
+  let total = 0;
+  for (const [, w] of weights) total += w;
+  let roll = rand() * total;
+  for (const [kind, w] of weights) {
+    roll -= w;
+    if (roll <= 0) return kind;
+  }
+  return weights[0][0];
+}
+
+/** A direction at least `minGap` away from every one in `avoid` (best effort). */
+function pickDirection(avoid: readonly number[], minGap: number, rand: () => number): number {
+  let best = rand() * TWO_PI;
+  let bestGap = -1;
+  for (let i = 0; i < 24; i++) {
+    const a = rand() * TWO_PI;
+    let gap = Math.PI;
+    for (const o of avoid) gap = Math.min(gap, angularGap(a, o));
+    if (gap >= minGap) return a;
+    if (gap > bestGap) {
+      bestGap = gap;
+      best = a;
+    }
+  }
+  return best;
+}
+
+/**
+ * Procedural wave. The noise never surrounds the arena evenly: it pours in
+ * from one or two sectors of the rim, pack after pack, and then the attack
+ * moves somewhere else. Each move is announced (see SECTORS.telegraphSec), so
+ * turning the orbits to meet it and backing the heart away is a decision the
+ * player has time to make.
+ *
+ * The roster opens up wave by wave: Drifters and a few Swarmers first,
+ * Splitters from wave 2, Bastions from wave 3. Every fifth wave ends a stage
+ * with its boss.
+ */
+export function buildWave(index: number, rand: () => number = Math.random): WavePlan {
+  const stage = stageOf(index);
+  const inStage = waveInStage(index);
+  const boss: EnemyKind | null = inStage === BOSS.everyWaves ? STAGES.bosses[stage - 1] : null;
+
+  const basePacks = Math.min(15, 4 + Math.round(index * 0.8));
+  const packCount = boss !== null ? Math.max(4, Math.round(basePacks * 0.6)) : basePacks;
+  const packGap = Math.max(1.05, 2.5 - index * 0.1) * (boss !== null ? 1.35 : 1);
+
+  // What this wave is made of: the kind it introduces is guaranteed, the rest is drawn by weight.
+  const packs: PackKind[] = [];
+  if (index === 1) {
+    packs.push('swarm');
+    if (rand() < 0.5) packs.push('swarm');
+  } else {
+    if (index === INTRO_WAVE.splitter) packs.push('splitter', 'splitter');
+    if (index === INTRO_WAVE.bastion) packs.push('bastion');
+    const weights: (readonly [PackKind, number])[] = [
+      ['drifter', 3],
+      ['swarm', 1.5 + Math.min(1.2, index * 0.1)],
+      ['splitter', 1.3],
+    ];
+    if (index >= INTRO_WAVE.bastion) weights.push(['bastion', Math.min(1.2, 0.45 + 0.08 * (index - INTRO_WAVE.bastion))]);
+    while (packs.length < packCount) packs.push(pickWeighted(weights, rand));
+  }
+  while (packs.length < packCount) packs.push('drifter');
+  // Shuffle, but always open on plain Drifters so the first seconds are readable.
+  for (let i = packs.length - 1; i > 0; i--) {
+    const j = Math.floor(rand() * (i + 1));
+    const tmp = packs[i];
+    packs[i] = packs[j];
+    packs[j] = tmp;
+  }
+  const firstDrifter = packs.indexOf('drifter');
+  if (firstDrifter > 0) {
+    packs[firstDrifter] = packs[0];
+    packs[0] = 'drifter';
+  }
+
+  const spawns: SpawnEntry[] = [];
+  const column = (t0: number, lane: number, kind: EnemyKind, count: number, spread: number): void => {
+    for (let i = 0; i < count; i++) {
+      spawns.push({ t: t0 + i * 0.16, kind, theta: lane + (rand() - 0.5) * spread, depth: rand() * 0.8 });
+    }
+  };
+
+  // Later stages open two sectors at once more often: a pincer the orbits cannot face all of.
+  const pincerChance = stage === 1 ? (inStage >= 4 ? 0.25 : 0) : stage === 2 ? 0.5 : 0.7;
+  const spread = SECTORS.halfWidth * 1.5;
+  const sectors: SectorPhase[] = [];
+  let previous: number[] = [];
+  let cursor = 0;
+  let t = SECTORS.telegraphSec + 0.3;
+  while (cursor < packs.length) {
+    const [lo, hi] = SECTORS.packsPerPhase;
+    const size = Math.min(packs.length - cursor, lo + Math.floor(rand() * (hi - lo + 1)));
+    let dirs: number[];
+    if (boss === KIND.prism && sectors.length === 0) {
+      // The twins close from opposite sides and their escort comes with them.
+      const a = rand() * TWO_PI;
+      dirs = [a, a + Math.PI];
+    } else {
+      const first = pickDirection(previous, SECTORS.minShift, rand);
+      dirs = [first];
+      if (rand() < pincerChance) dirs.push(pickDirection([...previous, first], 1.7, rand));
+    }
+
+    const t0 = t;
+    for (let p = 0; p < size; p++) {
+      const pack = packs[cursor + p];
+      const lane = dirs[Math.floor(rand() * dirs.length)] + (rand() - 0.5) * SECTORS.halfWidth * 0.5;
+      switch (pack) {
+        case 'drifter':
+          column(t, lane, KIND.drifter, 2 + Math.floor(rand() * Math.min(4, 1.6 + index * 0.25)), spread);
+          break;
+        case 'swarm': {
+          // A V formation: the leader first, wingmen fanning out behind it.
+          const count = index === 1 ? 3 : 4 + Math.floor(rand() * 3);
+          for (let i = 0; i < count; i++) {
+            const row = Math.ceil(i / 2);
+            const side = i % 2 === 0 ? -1 : 1;
+            spawns.push({ t: t + row * 0.1, kind: KIND.swarmer, theta: lane + side * row * 0.055, depth: row * 0.1 });
+          }
+          break;
+        }
+        case 'splitter':
+          spawns.push({ t, kind: KIND.splitter, theta: lane + (rand() - 0.5) * 0.2, depth: 0 });
+          column(t + 0.3, lane, KIND.drifter, index >= 3 ? 1 + Math.floor(rand() * 2) : 1, spread);
+          break;
+        case 'bastion':
+          // The armoured cube leads; its escort hides behind it.
+          spawns.push({ t, kind: KIND.bastion, theta: lane + (rand() - 0.5) * 0.16, depth: 0 });
+          column(t + 0.5, lane, KIND.drifter, 2, spread * 0.8);
+          break;
+      }
+      if (p < size - 1) t += packGap * (0.8 + rand() * 0.4);
+    }
+    sectors.push({ t0, t1: t + 0.6, dirs });
+    previous = dirs;
+    cursor += size;
+    // Room for the warning before the attack moves on.
+    t += Math.max(packGap, SECTORS.telegraphSec + 0.5);
+  }
+
+  if (boss !== null) {
+    const dirs = sectors[0].dirs;
+    spawns.push({ t: sectors[0].t0 + 0.8, kind: boss, theta: dirs[0], depth: 0.4 });
+    if (boss === KIND.prism) spawns.push({ t: sectors[0].t0 + 0.8, kind: boss, theta: dirs[1] ?? dirs[0] + Math.PI, depth: 0.4 });
+  }
+
+  spawns.sort((a, b) => a.t - b.t);
+  return {
+    index,
+    stage,
+    waveInStage: inStage,
+    sectors,
+    spawns,
+    // Slightly super-linear: one upgrade per wave must not be enough on its own. Each stage steps it up again.
+    hpMult: (1 + 0.24 * (index - 1) + 0.02 * (index - 1) * (index - 1)) * STAGES.hpFactor[stage - 1],
+    speedMult: Math.min(1.45, 1 + 0.03 * (index - 1)) * STAGES.speedFactor[stage - 1],
+    duration: spawns.length > 0 ? spawns[spawns.length - 1].t : 0,
+    boss,
+    intro:
+      index === INTRO_WAVE.splitter
+        ? ENEMY_SPECS[KIND.splitter].name
+        : index === INTRO_WAVE.bastion
+          ? ENEMY_SPECS[KIND.bastion].name
+          : null,
+  };
+}
