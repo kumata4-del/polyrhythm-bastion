@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import type { CardDef } from '../game/sim/cards';
-import { stageOf, waveInStage } from '../game/sim/waves';
+import { LAST_WAVE, stageOf, waveInStage } from '../game/sim/waves';
 import { useGameStore } from '../store';
 import { CardGlyph } from './CardGlyph';
 import { gameRef } from './gameRef';
@@ -28,6 +28,8 @@ export function CardOverlay() {
   const picksLeft = useGameStore((s) => s.picksLeft);
   const picksTotal = useGameStore((s) => s.picksTotal);
   const encore = picksTotal > 1;
+  // One redraw per stage.
+  const rerolls = useGameStore((s) => s.rerolls);
   const open = phase === 'cards';
 
   useEffect(() => {
@@ -38,6 +40,7 @@ export function CardOverlay() {
       const pad = ['Numpad1', 'Numpad2', 'Numpad3'].indexOf(e.code);
       const pick = idx >= 0 ? idx : pad;
       if (pick >= 0) gameRef.current?.pickCard(pick);
+      else if (e.code === 'KeyR') gameRef.current?.rerollCards();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -60,7 +63,11 @@ export function CardOverlay() {
       {/* Wide screens: heading at the top, clear of the orbits. Narrow: directly above the cards, clear of the vitals. */}
       <header className="flex flex-col items-center gap-2.5 px-5 pb-4 text-center sm:absolute sm:inset-x-0 sm:top-[max(1.5rem,env(safe-area-inset-top))] sm:pb-0">
         <p className={`hud-label ${encore ? 'glow text-unison' : 'text-ink-soft'}`}>
-          {encore ? `Stage ${stageOf(wave)} clear · Encore` : `Stage ${stageOf(wave)} · Wave ${waveInStage(wave)} cleared`}
+          {wave > LAST_WAVE
+            ? `Encore · Wave ${wave} cleared`
+            : encore
+              ? `Stage ${stageOf(wave)} clear · Encore`
+              : `Stage ${stageOf(wave)} · Wave ${waveInStage(wave)} cleared`}
         </p>
         <h2 className="glow pl-[0.5em] font-display text-[clamp(12px,1.7vw,18px)] font-bold uppercase tracking-[0.5em] text-ink">
           {picksLeft > 1 ? `Choose ${picksLeft} variations` : encore ? 'Choose one more' : 'Choose a variation'}
@@ -109,7 +116,19 @@ export function CardOverlay() {
           ))}
         </div>
 
-        <p className="hud-label hidden sm:block">Hover to preview · Press 1 · 2 · 3</p>
+        <div className="flex min-h-9 items-center gap-5">
+          <p className="hud-label hidden sm:block">Hover to preview · Press 1 · 2 · 3</p>
+          {rerolls > 0 && (
+            <button
+              type="button"
+              aria-label="カードを引き直す（ステージごとに1回）"
+              onClick={() => gameRef.current?.rerollCards()}
+              className="hud-label pointer-events-auto min-h-9 rounded-full border border-ink/20 pl-[calc(1rem+0.34em)] pr-4 text-ink-soft transition-colors duration-200 hover:border-gold hover:text-gold focus-visible:border-gold focus-visible:text-gold focus-visible:outline-none"
+            >
+              Reroll (R)
+            </button>
+          )}
+        </div>
       </div>
     </div>
   );

@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { ARENA, BALANCE, COLORS, ENEMY_SPECS, MAX_ENEMIES, type EnemyKind, type EnemyShape } from '../config';
+import { ARENA, BALANCE, COLORS, ENEMY_SPECS, MAX_ENEMIES, SIPHON, type EnemyKind, type EnemyShape } from '../config';
 
 export interface Enemy {
   active: boolean;
@@ -25,6 +25,14 @@ export interface Enemy {
   slow: number;
   /** Fraction of non-piercing damage it shrugs off right now (starts at its kind's value). */
   armor: number;
+  /** Seconds of a Siphon's lent armour left (refreshed while it stands inside the aura). */
+  lent: number;
+  /** Cadence Break: seconds its armour stays cut, and the share of it that is left meanwhile. */
+  breakSec: number;
+  breakFactor: number;
+  /** A kind that holds its distance: where it stops, and how long it still will. */
+  holdR: number;
+  holdLeft: number;
   flash: number;
   age: number;
   /** `age` at its last hit-spark burst: several hits on one frame share one burst. */
@@ -43,14 +51,17 @@ const VERT = /* glsl */ `
 attribute vec3 aBary;
 attribute float aFlash;
 attribute float aWound;
+attribute float aDim;
 varying vec3 vBary;
 varying vec3 vViewPos;
 varying float vFlash;
 varying float vWound;
+varying float vDim;
 void main() {
   vBary = aBary;
   vFlash = aFlash;
   vWound = aWound;
+  vDim = aDim;
   #ifdef USE_INSTANCING
     vec4 mv = modelViewMatrix * instanceMatrix * vec4(position, 1.0);
   #else
@@ -73,6 +84,7 @@ varying vec3 vBary;
 varying vec3 vViewPos;
 varying float vFlash;
 varying float vWound;
+varying float vDim;
 void main() {
   vec3 n = normalize(cross(dFdx(vViewPos), dFdy(vViewPos)));
   float ndv = abs(dot(n, normalize(-vViewPos)));
@@ -94,6 +106,8 @@ void main() {
     col += mix(uEdge, uHot, edge * 0.35) * edge * 0.95 * flicker;
     col += uEdge * pow(1.0 - ndv, 2.2) * 0.22;
     col = mix(col, vec3(1.0, 0.96, 0.90), flash);
+    // Broken armour: the band goes dark.
+    col *= 1.0 - 0.72 * vDim;
     gl_FragColor = vec4(col, 1.0);
   #endif
 }`;
@@ -102,8 +116,9 @@ void main() {
  * Non-indexed copy with a barycentric attribute for the wire edges. Edges
  * clearly longer than the triangle's shortest one are the diagonals a quad or
  * pentagon was triangulated with: they are hidden, so a cube shows a cube.
+ * @param everyEdge keep them all (a stretched solid whose faces are true triangles)
  */
-function baryGeometry(source: THREE.BufferGeometry): THREE.BufferGeometry {
+function baryGeometry(source: THREE.BufferGeometry, everyEdge = false): THREE.BufferGeometry {
   const geo = source.index ? source.toNonIndexed() : source;
   const pos = geo.attributes.position;
   const count = pos.count;
@@ -119,7 +134,7 @@ function baryGeometry(source: THREE.BufferGeometry): THREE.BufferGeometry {
     const len = [b.distanceTo(c), c.distanceTo(a), a.distanceTo(b)];
     const shortest = Math.min(len[0], len[1], len[2]);
     for (let k = 0; k < 3; k++) {
-      const hidden = len[k] > shortest * 1.25;
+      const hidden = !everyEdge && len[k] > shortest * 1.25;
       for (let v = 0; v < 3; v++) {
         // Component k is 0 along the edge opposite vertex k; pinning it to 1 erases that edge.
         bary[(i + v) * 3 + k] = hidden || v === k ? 1 : 0;
@@ -142,15 +157,26 @@ function shapeGeometry(shape: EnemyShape): THREE.BufferGeometry {
       return new THREE.IcosahedronGeometry(1, 0);
     case 'prism':
       return new THREE.CylinderGeometry(1, 1, 1.7, 3);
+    case 'shard':
+      // A needle: an octahedron drawn out along its axis.
+      return new THREE.OctahedronGeometry(1, 0).scale(0.46, 1.7, 0.46);
+    case 'gem':
+      return new THREE.OctahedronGeometry(1, 0).scale(1.25, 0.5, 1.25);
     default:
       return new THREE.OctahedronGeometry(1, 0);
   }
+}
+
+/** Solids that stand on their axis instead of tumbling: their outline is what tells them apart. */
+function upright(shape: EnemyShape): boolean {
+  return shape === 'shard' || shape === 'gem';
 }
 
 interface Batch {
   mesh: THREE.InstancedMesh;
   flash: THREE.InstancedBufferAttribute;
   wound: THREE.InstancedBufferAttribute;
+  dim: THREE.InstancedBufferAttribute;
   count: number;
 }
 
@@ -187,7 +213,7 @@ export class EnemyField {
     for (const spec of ENEMY_SPECS) {
       const material = this.makeMaterial(spec.edge, spec.hot, spec.bodyA, spec.bodyB, false);
       const capacity = spec.boss ? 4 : MAX_ENEMIES;
-      this.batches.push(this.makeBatch(baryGeometry(shapeGeometry(spec.shape)), material, capacity));
+      this.batches.push(this.makeBatch(baryGeometry(shapeGeometry(spec.shape), upright(spec.shape)), material, capacity));
     }
     // A violet band around everything armoured: "this one resists".
     this.armorRing = this.makeBatch(
@@ -218,6 +244,11 @@ export class EnemyField {
         knock: 0,
         slow: 0,
         armor: 0,
+        lent: 0,
+        breakSec: 0,
+        breakFactor: 1,
+        holdR: 0,
+        holdLeft: 0,
         flash: 0,
         age: 0,
         sparkAge: -1,
@@ -251,16 +282,19 @@ export class EnemyField {
   private makeBatch(geo: THREE.BufferGeometry, material: THREE.ShaderMaterial, capacity: number): Batch {
     const flash = new THREE.InstancedBufferAttribute(new Float32Array(capacity), 1);
     const wound = new THREE.InstancedBufferAttribute(new Float32Array(capacity), 1);
+    const dim = new THREE.InstancedBufferAttribute(new Float32Array(capacity), 1);
     flash.setUsage(THREE.DynamicDrawUsage);
     wound.setUsage(THREE.DynamicDrawUsage);
+    dim.setUsage(THREE.DynamicDrawUsage);
     geo.setAttribute('aFlash', flash);
     geo.setAttribute('aWound', wound);
+    geo.setAttribute('aDim', dim);
     const mesh = new THREE.InstancedMesh(geo, material, capacity);
     mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     mesh.count = 0;
     mesh.frustumCulled = false;
     this.group.add(mesh);
-    const batch: Batch = { mesh, flash, wound, count: 0 };
+    const batch: Batch = { mesh, flash, wound, dim, count: 0 };
     this.allBatches.push(batch);
     return batch;
   }
@@ -300,13 +334,19 @@ export class EnemyField {
     e.knock = 0;
     e.slow = 0;
     e.armor = spec.armor;
+    e.lent = 0;
+    e.breakSec = 0;
+    e.breakFactor = 1;
+    e.holdR = spec.hold > 0 ? SIPHON.holdMin + Math.random() * (SIPHON.holdMax - SIPHON.holdMin) : 0;
+    e.holdLeft = spec.hold;
     e.flash = 0;
     e.sparkAge = -1;
     e.age = 0;
     e.spin = Math.random() * Math.PI * 2;
     e.spinSpeed = spec.spin * (0.7 + Math.random() * 0.6) * (Math.random() < 0.5 ? -1 : 1);
     e.bobPhase = Math.random() * Math.PI * 2;
-    e.axis.set(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).normalize();
+    if (upright(spec.shape)) e.axis.copy(UP);
+    else e.axis.set(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).normalize();
     this.place(e);
     this.activeCount++;
     return e;
@@ -359,9 +399,16 @@ export class EnemyField {
         e.slow -= dt;
         pace = this.slowFactor;
       }
+      if (e.lent > 0) e.lent -= dt;
+      if (e.breakSec > 0) e.breakSec -= dt;
       // Rush in across the open floor, then settle to cruising speed near the orbits.
       const rush = Math.min(1, Math.max(0, (e.r - rushFrom) / 3.6));
-      const approach = e.speed * (1 + 1.3 * rush * rush) * pace;
+      let approach = e.speed * (1 + 1.3 * rush * rush) * pace;
+      // A kind that holds its distance stands there until its time is up, then comes on like the rest.
+      if (e.holdLeft > 0 && e.r <= e.holdR) {
+        e.holdLeft -= dt;
+        approach = 0;
+      }
       e.r = Math.max(0, e.r - (approach - e.knock) * dt);
       e.knock *= knockDecay;
       e.theta += (e.drift * pace + e.scatter) * dt;
@@ -395,7 +442,7 @@ export class EnemyField {
     return best;
   }
 
-  private write(b: Batch, e: Enemy, scale: number, wound: number): void {
+  private write(b: Batch, e: Enemy, scale: number, wound: number, dim = 0): void {
     if (b.count >= b.mesh.instanceMatrix.count) return;
     const i = b.count++;
     this.s.setScalar(scale);
@@ -403,6 +450,7 @@ export class EnemyField {
     b.mesh.setMatrixAt(i, this.m);
     (b.flash.array as Float32Array)[i] = e.flash;
     (b.wound.array as Float32Array)[i] = wound;
+    (b.dim.array as Float32Array)[i] = dim;
   }
 
   /** Decay hit flashes and write the instance buffers. */
@@ -421,11 +469,13 @@ export class EnemyField {
       this.write(this.batches[e.kind], e, scale, wound);
 
       const spec = ENEMY_SPECS[e.kind];
-      if (e.armor > 0) {
+      if (e.armor > 0 || e.lent > 0) {
         // The band turns on its own axis, slower, so it reads as a separate shell.
         this.q2.setFromAxisAngle(UP, e.spin * 0.6);
         this.q.multiply(this.q2);
-        this.write(this.armorRing, e, scale, wound);
+        // Cut by Cadence Break it shrinks and goes dark for as long as the cut lasts; a lent band sits a little tighter than a kind's own.
+        const cut = e.breakSec > 0 ? 1 - e.breakFactor : 0;
+        this.write(this.armorRing, e, scale * (e.armor > 0 ? 1 : 0.86) * (1 - 0.3 * cut), wound, cut);
       }
       if (spec.cage) {
         this.q.setFromAxisAngle(e.axis, -e.spin * 1.7);
@@ -439,6 +489,7 @@ export class EnemyField {
         b.mesh.instanceMatrix.needsUpdate = true;
         b.flash.needsUpdate = true;
         b.wound.needsUpdate = true;
+        b.dim.needsUpdate = true;
       }
     }
   }

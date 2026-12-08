@@ -1,7 +1,15 @@
 import { useEffect, useState } from 'react';
-import { stageOf, waveInStage } from '../game/sim/waves';
+import { ratioText, type CardDef } from '../game/sim/cards';
+import { LAST_WAVE, stageOf, waveInStage } from '../game/sim/waves';
 import { useGameStore } from '../store';
+import { CardGlyph } from './CardGlyph';
 import { gameRef } from './gameRef';
+
+const VOICE_TONE = ['text-voice-a', 'text-voice-b', 'text-voice-c'] as const;
+
+function tone(card: CardDef): string {
+  return card.voice !== undefined ? VOICE_TONE[card.voice] : 'text-gold';
+}
 
 /** How long the collapse (or the last chord) plays before the overlay and its input arrive. */
 const REVEAL_MS = 1100;
@@ -15,6 +23,16 @@ function Stat({ label, value, highlight }: { label: string; value: string; highl
   );
 }
 
+/** A smaller figure under the main three: how the run was played. */
+function Note({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="flex flex-col items-center gap-1.5">
+      <dt className="hud-label">{label}</dt>
+      <dd className="font-mono text-[15px] font-light leading-none tabular-nums text-ink-soft">{value}</dd>
+    </div>
+  );
+}
+
 /** The end of a run, either way: the heart fell silent, or every stage was cleared. */
 export function GameOverOverlay() {
   const phase = useGameStore((s) => s.phase);
@@ -22,6 +40,8 @@ export function GameOverOverlay() {
   const score = useGameStore((s) => s.score);
   const best = useGameStore((s) => s.best);
   const bestStreak = useGameStore((s) => s.bestStreak);
+  const voices = useGameStore((s) => s.voices);
+  const summary = useGameStore((s) => s.summary);
   const won = phase === 'victory';
   const open = phase === 'gameover' || won;
   const [ready, setReady] = useState(false);
@@ -39,24 +59,29 @@ export function GameOverOverlay() {
     if (!ready) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
-      if (e.code === 'Enter' || e.code === 'KeyR' || e.code === 'Space') {
+      // After the last stage, Enter carries the run on into the Encore; R starts over.
+      if (won && e.code === 'Enter') {
+        e.preventDefault();
+        gameRef.current?.continueEncore();
+      } else if (e.code === 'Enter' || e.code === 'KeyR' || (!won && e.code === 'Space')) {
         e.preventDefault();
         gameRef.current?.startRun();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [ready]);
+  }, [ready, won]);
 
   if (!open || !ready) return null;
   const newBest = score > 0 && score >= best;
+  const pulses = summary ? summary.super + summary.just + summary.good + summary.miss : 0;
 
   return (
     <div
       role="dialog"
       aria-modal="true"
       aria-label={won ? 'ゲームクリア' : 'ゲームオーバー'}
-      className={`absolute inset-0 flex animate-veil-in flex-col items-center justify-center gap-10 px-6 text-center ${
+      className={`absolute inset-0 flex animate-veil-in flex-col items-center justify-center gap-[clamp(1.5rem,4.5vh,2.5rem)] px-6 text-center ${
         won
           ? 'bg-[radial-gradient(ellipse_at_50%_45%,rgba(8,10,30,0.35)_0%,rgba(5,6,20,0.86)_80%)]'
           : 'bg-[radial-gradient(ellipse_at_50%_45%,rgba(20,4,14,0.55)_0%,rgba(5,6,20,0.9)_80%)]'
@@ -80,22 +105,57 @@ export function GameOverOverlay() {
         {won ? (
           <Stat label="Best streak" value={String(bestStreak)} />
         ) : (
-          <Stat label="Stage · Wave" value={`${stageOf(wave)}-${waveInStage(wave)}`} />
+          <Stat label={wave > LAST_WAVE ? 'Encore · Wave' : 'Stage · Wave'} value={wave > LAST_WAVE ? String(wave) : `${stageOf(wave)}-${waveInStage(wave)}`} />
         )}
         <Stat label="Score" value={String(score).padStart(6, '0')} highlight={newBest} />
         <Stat label={newBest ? 'New best' : 'Best'} value={String(best).padStart(6, '0')} highlight={newBest} />
       </dl>
 
+      {summary && (
+        <div className="flex animate-rise-in flex-col items-center gap-4 [animation-delay:310ms]">
+          <dl className="flex items-start gap-[clamp(1.25rem,4.5vw,3rem)]">
+            <Note label="Rhythm" value={ratioText(voices)} />
+            <Note label="Just accuracy" value={pulses > 0 ? `${Math.round(((summary.super + summary.just) / pulses) * 100)}%` : '–'} />
+            <Note label="Super just" value={String(summary.super)} />
+          </dl>
+          {summary.cards.length > 0 && (
+            <ul aria-label="取ったカード" className="flex max-w-[min(92vw,620px)] flex-wrap justify-center gap-x-2 gap-y-1.5">
+              {summary.cards.map((card, i) => (
+                <li key={i} title={card.title} className={tone(card)}>
+                  <CardGlyph card={card} className="h-7 w-7" />
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+
       <div className="flex animate-rise-in flex-col items-center gap-4 [animation-delay:360ms]">
-        <button
-          type="button"
-          autoFocus
-          onClick={() => gameRef.current?.startRun()}
-          className="glow rounded-full border border-unison/60 py-3.5 pl-[calc(2.75rem+0.5em)] pr-11 font-display text-[12px] font-bold uppercase tracking-[0.5em] text-unison transition-[background-color,box-shadow,border-color] duration-200 hover:border-unison hover:bg-unison/10 hover:shadow-[0_0_36px_-8px_var(--color-gold)]"
-        >
-          {won ? 'Play again' : 'Retry'}
-        </button>
-        <p className="hud-label">Enter · R</p>
+        <div className="flex flex-wrap items-center justify-center gap-4">
+          {won && (
+            <button
+              type="button"
+              autoFocus
+              onClick={() => gameRef.current?.continueEncore()}
+              className="glow rounded-full border border-unison/60 py-3.5 pl-[calc(2.25rem+0.5em)] pr-9 font-display text-[12px] font-bold uppercase tracking-[0.5em] text-unison transition-[background-color,box-shadow,border-color] duration-200 hover:border-unison hover:bg-unison/10 hover:shadow-[0_0_36px_-8px_var(--color-gold)]"
+            >
+              Continue · Encore
+            </button>
+          )}
+          <button
+            type="button"
+            autoFocus={!won}
+            onClick={() => gameRef.current?.startRun()}
+            className={
+              won
+                ? 'rounded-full border border-ink/25 py-3.5 pl-[calc(2.25rem+0.5em)] pr-9 font-display text-[12px] font-bold uppercase tracking-[0.5em] text-ink-soft transition-[background-color,border-color,color] duration-200 hover:border-ink/60 hover:text-ink focus-visible:border-ink/60 focus-visible:text-ink'
+                : 'glow rounded-full border border-unison/60 py-3.5 pl-[calc(2.75rem+0.5em)] pr-11 font-display text-[12px] font-bold uppercase tracking-[0.5em] text-unison transition-[background-color,box-shadow,border-color] duration-200 hover:border-unison hover:bg-unison/10 hover:shadow-[0_0_36px_-8px_var(--color-gold)]'
+            }
+          >
+            {won ? 'Play again' : 'Retry'}
+          </button>
+        </div>
+        <p className="hud-label">{won ? 'Enter · Encore — R · Play again' : 'Enter · R'}</p>
       </div>
     </div>
   );

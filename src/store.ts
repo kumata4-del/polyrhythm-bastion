@@ -1,6 +1,9 @@
 import { create } from 'zustand';
-import { BALANCE, INITIAL_VOICES, type VoiceCfg } from './game/config';
+import { BALANCE, INITIAL_VOICES, PRESETS, type VoiceCfg } from './game/config';
 import type { CardDef } from './game/sim/cards';
+import type { Judgement } from './game/sim/rules';
+
+export type { Judgement };
 
 /** `victory` = every stage cleared. */
 export type Phase = 'title' | 'playing' | 'cards' | 'gameover' | 'victory';
@@ -11,15 +14,23 @@ export interface Banner {
   sub?: string;
 }
 
-/** Timing verdict of a manual pulse. `super` is a JUST that landed on a Coincidence. */
-export type Judgement = 'super' | 'just' | 'good' | 'miss';
-
 export interface Callout {
   id: number;
   kind: Judgement;
   text: string;
   /** What it did to the run, set in the numeric face: "×5", "(KEEP)", "(-1 Lv)". */
   tail?: string;
+  /** Which side of the node a GOOD or a MISS fell on. */
+  timing?: 'EARLY' | 'LATE';
+}
+
+/** How a run went: its pulses by verdict and the cards taken, in order. Written when the run ends. */
+export interface RunSummary {
+  super: number;
+  just: number;
+  good: number;
+  miss: number;
+  cards: CardDef[];
 }
 
 /**
@@ -30,8 +41,10 @@ export interface GameStore {
   phase: Phase;
   paused: boolean;
   muted: boolean;
-  /** Wave number across the whole run (1..15). The stage and the wave inside it are derived from it. */
+  /** Wave number across the whole run (1..15, and on past it in the Encore). The stage and the wave inside it are derived from it. */
   wave: number;
+  /** The run has gone on past the last stage. */
+  encore: boolean;
   hp: number;
   maxHp: number;
   score: number;
@@ -52,6 +65,14 @@ export interface GameStore {
   /** Cards still to take this intermission, and how many the intermission started with. */
   picksLeft: number;
   picksTotal: number;
+  /** Redraws of the cards left (one per stage). */
+  rerolls: number;
+  /** The opening rhythm chosen on the title screen: an index into PRESETS. */
+  preset: number;
+  /** Milliseconds taken off every press before it is judged (audio latency), -100 … 100. */
+  audioOffsetMs: number;
+  /** The finished run, for the result screen. Null while one is in progress. */
+  summary: RunSummary | null;
   /** Bumped once, on the first run, to show the one-line how-to. 0 = never shown. */
   hintId: number;
   /** Card preview: how many core HP pips the hovered card would restore. */
@@ -65,6 +86,8 @@ export interface GameStore {
 
 const BEST_KEY = 'polyrhythm-bastion.best';
 const BEST_STREAK_KEY = 'polyrhythm-bastion.best-streak';
+const PRESET_KEY = 'polyrhythm-bastion.preset';
+const AUDIO_OFFSET_KEY = 'polyrhythm-bastion.audio-offset-ms';
 
 function loadNumber(key: string): number {
   try {
@@ -92,11 +115,39 @@ export function saveBestStreak(streak: number): void {
   saveNumber(BEST_STREAK_KEY, streak);
 }
 
+/** A whole number from storage that may be zero or negative, held inside [min, max]. */
+function loadInt(key: string, min: number, max: number, fallback: number): number {
+  try {
+    const raw = window.localStorage.getItem(key);
+    const n = raw === null || raw === '' ? Number.NaN : Number(raw);
+    return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.round(n))) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function saveInt(key: string, value: number): void {
+  try {
+    window.localStorage.setItem(key, String(Math.round(value)));
+  } catch {
+    /* storage unavailable: the setting just will not persist */
+  }
+}
+
+export function savePreset(index: number): void {
+  saveInt(PRESET_KEY, index);
+}
+
+export function saveAudioOffset(ms: number): void {
+  saveInt(AUDIO_OFFSET_KEY, ms);
+}
+
 export const useGameStore = create<GameStore>(() => ({
   phase: 'title',
   paused: false,
   muted: false,
   wave: 0,
+  encore: false,
   hp: BALANCE.coreMaxHp,
   maxHp: BALANCE.coreMaxHp,
   score: 0,
@@ -112,6 +163,10 @@ export const useGameStore = create<GameStore>(() => ({
   bossHp: 0,
   picksLeft: 0,
   picksTotal: 0,
+  rerolls: 0,
+  preset: loadInt(PRESET_KEY, 0, PRESETS.length - 1, 0),
+  audioOffsetMs: loadInt(AUDIO_OFFSET_KEY, -100, 100, 0),
+  summary: null,
   hintId: 0,
   healPreview: 0,
   maxHpPreview: 0,

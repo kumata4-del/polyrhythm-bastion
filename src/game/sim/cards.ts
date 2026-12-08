@@ -1,6 +1,6 @@
-import { BALANCE, MAX_BEATS, ORBS, type VoiceCfg, type VoiceIndex } from '../config';
+import { BALANCE, MAX_BEATS, MIN_CYCLE_SEC, ORBS, type VoiceCfg, type VoiceIndex } from '../config';
 
-export type CardKind = 'beat' | 'unlock' | 'power' | 'orb' | 'pulse' | 'burst' | 'guard';
+export type CardKind = 'beat' | 'unlock' | 'power' | 'orb' | 'pulse' | 'burst' | 'guard' | 'tempo' | 'shatter' | 'cadence' | 'crescendo';
 
 export interface CardDef {
   id: string;
@@ -31,7 +31,13 @@ export interface RunStats {
   pulseLevel: number;
   burstLevel: number;
   guardLevel: number;
+  /** Picks of Accelerando, and the cycle length they leave (always `cycleSecAt(tempoLevel)`). */
+  tempoLevel: number;
   cycleSec: number;
+  /** Picks of Resonant Shatter / Cadence Break / Crescendo. */
+  shatterLevel: number;
+  cadenceLevel: number;
+  crescendoLevel: number;
 }
 
 export function initialStats(): RunStats {
@@ -42,7 +48,11 @@ export function initialStats(): RunStats {
     pulseLevel: 0,
     burstLevel: 0,
     guardLevel: 0,
+    tempoLevel: 0,
     cycleSec: BALANCE.cycleSec,
+    shatterLevel: 0,
+    cadenceLevel: 0,
+    crescendoLevel: 0,
   };
 }
 
@@ -55,7 +65,11 @@ export function copyStats(from: RunStats, into: RunStats): RunStats {
   into.pulseLevel = from.pulseLevel;
   into.burstLevel = from.burstLevel;
   into.guardLevel = from.guardLevel;
+  into.tempoLevel = from.tempoLevel;
   into.cycleSec = from.cycleSec;
+  into.shatterLevel = from.shatterLevel;
+  into.cadenceLevel = from.cadenceLevel;
+  into.crescendoLevel = from.crescendoLevel;
   return into;
 }
 
@@ -153,6 +167,32 @@ export function guardHeal(hp: number, maxHp: number): { hp: number; maxHp: numbe
   return { hp: Math.min(max, hp + Math.ceil(max * C.guardHealShare)), maxHp: max };
 }
 
+/** Length of the cycle after `level` picks of Accelerando. Never below MIN_CYCLE_SEC. */
+export function cycleSecAt(level: number): number {
+  return Math.max(MIN_CYCLE_SEC, BALANCE.cycleSec * Math.pow(C.accelMult, Math.max(0, level)));
+}
+
+/** Resonant Shatter: what a slowed enemy takes from orbit A's orb or a JUST pulse (×1 without the card). */
+export function shatterMult(s: RunStats): number {
+  return 1 + C.shatterAdd * s.shatterLevel;
+}
+
+/** Cadence Break: how long a SUPER JUST pulse or a Coincidence Burst cuts armour for (0 without the card) … */
+export function cadenceSec(s: RunStats): number {
+  return s.cadenceLevel > 0 ? C.cadenceSec[Math.min(s.cadenceLevel, C.cadenceSec.length) - 1] : 0;
+}
+
+/** … and the share of its armour an enemy keeps meanwhile (1 without the card, 0 = none left). */
+export function cadenceFactor(s: RunStats): number {
+  return s.cadenceLevel > 0 ? C.cadenceArmorFactor[Math.min(s.cadenceLevel, C.cadenceArmorFactor.length) - 1] : 1;
+}
+
+/** Crescendo: the factor on every orb and every burst bolt while the streak of JUSTs is at `streak`. */
+export function crescendoMult(s: RunStats, streak: number): number {
+  if (s.crescendoLevel <= 0 || streak < C.crescendoStreak) return 1;
+  return 1 + C.crescendoAdd * s.crescendoLevel + (streak >= C.crescendoPeakStreak ? C.crescendoPeakAdd : 0);
+}
+
 /** Apply the stat side of a card (beats, unlocks and HP are the game's to change). */
 export function applyCardStats(s: RunStats, card: CardDef): void {
   const v = card.voice;
@@ -179,7 +219,64 @@ export function applyCardStats(s: RunStats, card: CardDef): void {
     case 'guard':
       s.guardLevel += 1;
       break;
+    case 'tempo':
+      s.tempoLevel += 1;
+      s.cycleSec = cycleSecAt(s.tempoLevel);
+      break;
+    case 'shatter':
+      s.shatterLevel += 1;
+      break;
+    case 'cadence':
+      s.cadenceLevel += 1;
+      break;
+    case 'crescendo':
+      s.crescendoLevel += 1;
+      break;
   }
+}
+
+/** Everything a card can change about a run. */
+export interface RunBuild {
+  voices: VoiceCfg[];
+  stats: RunStats;
+  hp: number;
+  maxHp: number;
+}
+
+/**
+ * Take a card: stats, beats, unlocks and core HP, all in one place. The game applies cards
+ * through this and nothing else. Returns true when the rhythm (beats, orbits or tempo) changed.
+ */
+export function applyCardToRun(run: RunBuild, card: CardDef): boolean {
+  let rhythmChanged = false;
+  applyCardStats(run.stats, card);
+  const v = card.voice;
+  switch (card.kind) {
+    case 'beat':
+      if (v !== undefined && run.voices[v].n < MAX_BEATS) {
+        run.voices[v].n += 1;
+        rhythmChanged = true;
+      }
+      break;
+    case 'unlock':
+      if (v !== undefined && !run.voices[v].enabled) {
+        run.voices[v].enabled = true;
+        rhythmChanged = true;
+      }
+      break;
+    case 'guard': {
+      const after = guardHeal(run.hp, run.maxHp);
+      run.hp = after.hp;
+      run.maxHp = after.maxHp;
+      break;
+    }
+    case 'tempo':
+      rhythmChanged = true;
+      break;
+    default:
+      break;
+  }
+  return rhythmChanged;
 }
 
 export function ratioText(voices: readonly VoiceCfg[]): string {
@@ -385,14 +482,81 @@ export function cardPool(ctx: OfferContext): Weighted[] {
       },
     });
   }
+
+  // Accelerando is only on the table while the next step still stays above the floor.
+  if (s.tempoLevel < C.accelMaxLevel && BALANCE.cycleSec * Math.pow(C.accelMult, s.tempoLevel + 1) >= MIN_CYCLE_SEC) {
+    const next = cycleSecAt(s.tempoLevel + 1);
+    const faster = Math.round((s.cycleSec / next - 1) * 100);
+    pool.push({
+      weight: 2,
+      card: {
+        id: 'tempo',
+        kind: 'tempo',
+        title: 'Accelerando',
+        stat: '1周の長さ',
+        from: `${s.cycleSec.toFixed(2)}s`,
+        to: `${next.toFixed(2)}s`,
+        gain: `全ての拍 +${faster}% · 共鳴ノードも速く`,
+        desc: `曲のテンポを上げ、1周を ${s.cycleSec.toFixed(2)} 秒から ${next.toFixed(2)} 秒に縮める。全軌道の発射、同時着弾、共鳴ノードの通過がすべて +${faster}% 速くなる。`,
+      },
+    });
+  }
+  if (ctx.voices[2].enabled && s.shatterLevel < C.shatterMaxLevel) {
+    const now = shatterMult(s);
+    pool.push({
+      weight: 2,
+      card: {
+        id: 'shatter',
+        kind: 'shatter',
+        voice: 2,
+        title: 'Resonant Shatter',
+        stat: 'スロウ中の敵への威力',
+        from: times(now),
+        to: times(now + C.shatterAdd),
+        gain: `軌道A の球 · JUST パルス +${Math.round(C.shatterAdd * 100)}%`,
+        desc: `軌道Cのスプラッシュでスロウ中の敵に、軌道Aの貫通球か JUST / SUPER JUST のパルスが当たると、ダメージが +${Math.round(C.shatterAdd * 100)}% 増える。`,
+      },
+    });
+  }
+  if (ctx.wave >= C.cadenceFromWave && s.cadenceLevel < C.cadenceMaxLevel) {
+    const sec = C.cadenceSec[s.cadenceLevel];
+    const left = Math.round(C.cadenceArmorFactor[s.cadenceLevel] * 100);
+    pool.push({
+      weight: 2,
+      card: {
+        id: 'cadence',
+        kind: 'cadence',
+        title: 'Cadence Break',
+        stat: '装甲を崩す時間',
+        from: `${cadenceSec(s)}s`,
+        to: `${sec}s`,
+        gain: left > 0 ? `装甲 ${left}% に · SUPER JUST / 同時着弾` : '装甲 無効 · SUPER JUST / 同時着弾',
+        desc: `SUPER JUST のパルスか Coincidence Burst が当たった装甲持ちの敵は、${sec} 秒のあいだ装甲が${left > 0 ? ` ${left}% に落ちる` : '無くなる'}。その間は全ての攻撃が通る。`,
+      },
+    });
+  }
+  if (s.crescendoLevel < C.crescendoMaxLevel) {
+    const after = C.crescendoAdd * (s.crescendoLevel + 1);
+    pool.push({
+      weight: 2,
+      card: {
+        id: 'crescendo',
+        kind: 'crescendo',
+        title: 'Crescendo',
+        stat: `STREAK ${C.crescendoStreak} 以上の球の威力`,
+        from: `+${Math.round(C.crescendoAdd * s.crescendoLevel * 100)}%`,
+        to: `+${Math.round(after * 100)}%`,
+        gain: `STREAK ${C.crescendoPeakStreak} で さらに +${Math.round(C.crescendoPeakAdd * 100)}% · 雷撃にも`,
+        desc: `連続 JUST が ${C.crescendoStreak} 以上続いている間、全軌道の球と同時着弾の雷撃の威力が +${Math.round(after * 100)}%。${C.crescendoPeakStreak} 以上ならさらに +${Math.round(C.crescendoPeakAdd * 100)}%。MISS で途切れる。`,
+      },
+    });
+  }
   return pool;
 }
 
-/** Three distinct upgrade cards, weighted by what the current build can use. */
-export function rollOffers(ctx: OfferContext, rand: () => number = Math.random): CardDef[] {
-  const pool = cardPool(ctx);
-  const picked: CardDef[] = [];
-  while (picked.length < 3 && pool.length > 0) {
+/** Draw up to `count` distinct cards from a weighted pool (the pool is consumed). */
+function draw(pool: Weighted[], count: number, rand: () => number, into: CardDef[]): CardDef[] {
+  while (into.length < count && pool.length > 0) {
     let total = 0;
     for (const w of pool) total += w.weight;
     let roll = rand() * total;
@@ -401,8 +565,28 @@ export function rollOffers(ctx: OfferContext, rand: () => number = Math.random):
       roll -= pool[idx].weight;
       if (roll <= 0) break;
     }
-    picked.push(pool[idx].card);
+    into.push(pool[idx].card);
     pool.splice(idx, 1);
   }
-  return picked;
+  return into;
+}
+
+/** How many cards an intermission lays out. */
+export const OFFER_COUNT = 3;
+
+/**
+ * Reroll: as many cards as are on the table now (three, normally), drawn first from what is
+ * not on it. Only when the rest of the pool cannot fill the table do current cards come back.
+ */
+export function rerollOffers(ctx: OfferContext, current: readonly CardDef[], rand: () => number = Math.random): CardDef[] {
+  const pool = cardPool(ctx);
+  const count = Math.min(pool.length, Math.max(1, Math.min(OFFER_COUNT, current.length)));
+  const fresh = pool.filter((w) => !current.some((c) => c.id === w.card.id));
+  const kept = pool.filter((w) => current.some((c) => c.id === w.card.id));
+  return draw(kept, count, rand, draw(fresh, count, rand, []));
+}
+
+/** Three distinct upgrade cards, weighted by what the current build can use. */
+export function rollOffers(ctx: OfferContext, rand: () => number = Math.random): CardDef[] {
+  return draw(cardPool(ctx), OFFER_COUNT, rand, []);
 }

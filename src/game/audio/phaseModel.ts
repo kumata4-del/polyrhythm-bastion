@@ -2,6 +2,8 @@ import type { VoiceCfg, VoiceIndex } from '../config';
 
 export const VOICE_COUNT = 3;
 const COINCIDENCE_EPS = 1e-6;
+/** A voice re-based by a config change never sounds closer than this to its own last scheduled beat. */
+const MIN_BEAT_GAP_SEC = 1e-6;
 
 export interface PhaseConfig {
   cycleSec: number;
@@ -11,6 +13,8 @@ export interface PhaseConfig {
 export interface BeatEvent {
   voice: VoiceIndex;
   beatIndex: number;
+  /** Which cycle since the clock started (0, 1, 2 …): what the music's slow changes are counted in. */
+  cycle: number;
   /** Position inside the shared cycle, 0..1. */
   cyclePos: number;
   /** AudioContext time at which the beat sounds. */
@@ -225,8 +229,10 @@ export class PhaseModel {
     let guard = 0;
     while (guard++ < 256) {
       const m = this.nextResAbs;
-      const time = this.anchorTime + (m / n - this.anchorPhase) * this.config.cycleSec;
+      let time = this.anchorTime + (m / n - this.anchorPhase) * this.config.cycleSec;
       if (time > horizon + 1e-12) break;
+      // Strictly rising, like the beats (see scheduleUntil).
+      if (time < this.lastScheduledRes + MIN_BEAT_GAP_SEC) time = this.lastScheduledRes + MIN_BEAT_GAP_SEC;
       this.lastScheduledRes = time;
       this.nextResAbs = m + 1;
       onCross(time, m % n);
@@ -269,14 +275,15 @@ export class PhaseModel {
       const newV = nextCfg.voices[v];
       if (!newV.enabled) continue;
       if (oldV.n !== newV.n || !oldV.enabled) {
-        let phaseLimit = this.anchorPhase;
-        if (this.lastScheduledBeatTime[v] >= this.anchorTime - 1e-9) {
-          phaseLimit =
-            this.anchorPhase +
-            Math.max(0, this.lastScheduledBeatTime[v] - this.anchorTime) / nextCfg.cycleSec +
-            1e-6;
-        }
-        this.nextBeatAbs[v] = Math.ceil(phaseLimit * newV.n - 1e-9);
+        // The first beat of the new division at or after the switch …
+        let m = Math.ceil(this.anchorPhase * newV.n - 1e-9);
+        // … but never one this voice has already sounded, nor one on top of it: the test is
+        // made in time, the unit the beats were handed out in, so no rounding of the phase can
+        // let the same instant through twice.
+        const last = this.lastScheduledBeatTime[v];
+        let guard = 0;
+        while (guard++ < 4096 && this.anchorTime + (m / newV.n - this.anchorPhase) * nextCfg.cycleSec <= last + MIN_BEAT_GAP_SEC) m++;
+        this.nextBeatAbs[v] = m;
       }
     }
     return true;
@@ -299,12 +306,18 @@ export class PhaseModel {
         const cycleIndex = Math.floor(m / n);
         const beatIndex = m - cycleIndex * n;
         const cyclePos = beatIndex / n;
-        const evTime = this.anchorTime + (cycleIndex + cyclePos - this.anchorPhase) * cfg.cycleSec;
+        let evTime = this.anchorTime + (cycleIndex + cyclePos - this.anchorPhase) * cfg.cycleSec;
         if (evTime > horizon + 1e-12) break;
+        // A voice's beats are handed out in strictly rising time. This only bites for a beat that
+        // was already overdue when the tempo changed (its place under the new tempo can fall
+        // before the beat ahead of it): it is stamped just after that one instead.
+        const floor = this.lastScheduledBeatTime[i] + MIN_BEAT_GAP_SEC;
+        if (evTime < floor) evTime = floor;
 
         pending.push({
           voice: i as VoiceIndex,
           beatIndex,
+          cycle: cycleIndex,
           cyclePos,
           time: evTime,
           isDownbeat: beatIndex === 0,

@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { COLORS, TIMING_GUIDE } from '../config';
+import { guideFirst } from '../sim/rules';
 
 const MAX = TIMING_GUIDE.maxRings;
 
@@ -127,7 +128,7 @@ export class TimingGuide {
     let landed = false;
 
     // First crossing still inside the trailing window, then every one up to the lead time.
-    let k = Math.ceil(x - G.trailSec / gapSec - 1e-9);
+    let k = guideFirst(x, gapSec);
     for (; count < MAX; k++) {
       const lead = (k - x) * gapSec;
       if (lead > G.leadSec) break;

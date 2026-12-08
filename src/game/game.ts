@@ -1,9 +1,9 @@
 import * as THREE from 'three';
-import { saveBest, saveBestStreak, useGameStore, type Judgement, type Phase } from '../store';
+import { saveAudioOffset, saveBest, saveBestStreak, savePreset, useGameStore, type Judgement, type Phase, type RunSummary } from '../store';
 import { AudioEngine } from './audio/engine';
 import type { BeatEvent } from './audio/phaseModel';
 import { beatBus } from './bus';
-import { ARENA, BALANCE, BOSS, COLORS, ENEMY_SPECS, INITIAL_VOICES, KIND, MAX_BEATS, MAX_ORBS, ORBS, RESONANCE_NODE, RING_SPECS, SECTORS, SPLITTER, STAGES, type EnemyKind, type VoiceCfg } from './config';
+import { ARENA, BALANCE, BOSS, COLORS, ENEMY_SPECS, INITIAL_VOICES, KIND, MAX_ORBS, ORBS, PRESETS, RESONANCE_NODE, RING_SPECS, SECTORS, SIPHON, SPLITTER, STAGES, type EnemyKind, type VoiceCfg } from './config';
 import { Effects, shockwaveEase } from './render/effects';
 import { EnemyField, type Enemy } from './render/enemies';
 import { Environment } from './render/environment';
@@ -18,11 +18,15 @@ import { TimingGuide } from './render/timingGuide';
 import { VoiceRings } from './render/voices';
 import {
   applyCardStats,
+  applyCardToRun,
   burstDamageMult,
   burstKnockback,
   burstRadius,
+  cadenceFactor,
+  cadenceSec,
   cardPool,
   copyStats,
+  crescendoMult,
   guardDamage,
   guardHeal,
   guardKnockback,
@@ -35,15 +39,39 @@ import {
   orbSpeed,
   pulseDamageMult,
   pulseRadiusMult,
+  rerollOffers,
   rollOffers,
+  shatterMult,
   slowFactor,
   slowSec,
   splashRadius,
   type CardDef,
   type OfferContext,
+  type RunBuild,
   type RunStats,
 } from './sim/cards';
-import { buildWave, type WavePlan } from './sim/waves';
+import {
+  armorDamage,
+  beatStep,
+  bossFirstWait,
+  bossPeriod,
+  bossDownbeat,
+  bossTells,
+  burstCharge,
+  canParry,
+  comboMult,
+  effectiveArmor,
+  isGrandBurst,
+  isJust,
+  judgePulse,
+  miteShielded,
+  moveStep,
+  nextCombo,
+  nextStreak,
+  pulseCooldown,
+  type CoreMotion,
+} from './sim/rules';
+import { buildWave, LAST_WAVE, type WavePlan } from './sim/waves';
 
 const DRAG_THRESHOLD_PX = 7;
 const CLICK_MAX_MS = 400;
@@ -73,6 +101,9 @@ const ORB_FLOOR_Y = 0.25;
 const ORB_FADE_DIST = 1.2;
 /** Card preview of orbit A's Marcato: the ghost orb sparks once per enemy it would pass through, this far apart. */
 const GHOST_POP_GAP = 1.0;
+/** The audio offset setting: its range and step, in milliseconds. */
+const AUDIO_OFFSET_MAX_MS = 100;
+const AUDIO_OFFSET_STEP_MS = 10;
 
 /** One orb in flight. Its picture lives in OrbField under the same index. */
 interface Orb {
@@ -96,6 +127,8 @@ interface Orb {
   travel: number;
   /** Enemies it may still pass through. */
   pierce: number;
+  /** Resonant Shatter: its damage factor against a slowed enemy (1 = none). */
+  shatter: number;
   turn: number;
   splash: number;
   slowSec: number;
@@ -123,6 +156,13 @@ interface WaveSpec {
   pierce: boolean;
   /** Each enemy the front reaches answers with a light tick (the manual pulse). */
   tick: boolean;
+  /** Resonant Shatter: damage factor against a slowed enemy (1 = none). */
+  shatter: number;
+  /** Cadence Break: seconds an armoured enemy's armour stays cut, and the share of it left (0 s = none). */
+  breakSec: number;
+  breakFactor: number;
+  /** A SUPER JUST: it breaks a boss's charge or the strike it is about to land. */
+  parry: boolean;
 }
 
 interface DamageWave extends WaveSpec {
@@ -130,11 +170,6 @@ interface DamageWave extends WaveSpec {
   age: number;
   /** uids already struck, so the expanding front hits each enemy once. */
   hit: Set<number>;
-}
-
-/** The pulse multiplier for a number of steps: ×1.0, ×1.1 … ×2.0. Kept as whole steps so it never drifts. */
-function comboMult(steps: number): number {
-  return Math.round((1 + BALANCE.combo.step * steps) * 10) / 10;
 }
 
 interface DragState {
@@ -151,8 +186,10 @@ interface DragState {
 interface BossSlot {
   enemy: Enemy | null;
   uid: number;
-  /** Seconds to its next action. */
-  timer: number;
+  /** Downbeats until its next action: bosses act on the bar line, counted in cycles of the song. */
+  left: number;
+  /** It has given its warning for that action. */
+  told: boolean;
   /** Which action comes next (Poly-Overlord cycles through four). */
   step: number;
   /** Poly-Overlord: armoured second half. */
@@ -188,7 +225,8 @@ export class Game {
 
   /** The heart's position on the floor. Everything it owns (orbits, guide, reach) rides with it. */
   private readonly core: THREE.Vector3;
-  private readonly coreVel = new THREE.Vector2();
+  /** Its position and velocity as the movement rules see them (`core` mirrors x / z). */
+  private readonly motion: CoreMotion = { x: 0, z: 0, vx: 0, vz: 0 };
   private moveUp = false;
   private moveDown = false;
   private moveLeft = false;
@@ -236,6 +274,13 @@ export class Game {
   private hintShown = false;
   private pulseReadyAt = 0;
   private pulseCooldown = 1;
+  /** Seconds taken off every press before it is judged (the player's audio latency setting). */
+  private audioOffset = useGameStore.getState().audioOffsetMs / 1000;
+  /** How the run's pulses were judged, and the cards taken: shown when the run ends. */
+  private readonly counts = { super: 0, just: 0, good: 0, miss: 0 };
+  private picked: CardDef[] = [];
+  /** Card redraws left (one per stage, and per five Encore waves). */
+  private rerolls = 0;
 
   // Card preview (hover / focus)
   private preview: CardDef | null = null;
@@ -246,6 +291,11 @@ export class Game {
   private readonly previewStats: RunStats = initialStats();
   /** Unlock preview: the last ghost node the ghost comet struck. */
   private previewBeat = -1;
+  /** Previews told in two beats (the splash, then what answers it): which beat comes next, and where it happens. */
+  private previewStage = 0;
+  private readonly previewAt = new THREE.Vector3();
+  /** Scratch for `applyCardToRun`. */
+  private readonly build: RunBuild = { voices: [], stats: initialStats(), hp: 0, maxHp: 0 };
 
   // Orbs in flight
   private readonly orbs: Orb[] = [];
@@ -267,8 +317,8 @@ export class Game {
 
   // Bosses (Twin Prism brings two)
   private readonly bosses: BossSlot[] = [
-    { enemy: null, uid: 0, timer: 0, step: 0, phase2: false, charge: 0, baseSpeed: 0 },
-    { enemy: null, uid: 0, timer: 0, step: 0, phase2: false, charge: 0, baseSpeed: 0 },
+    { enemy: null, uid: 0, left: 0, told: false, step: 0, phase2: false, charge: 0, baseSpeed: 0 },
+    { enemy: null, uid: 0, left: 0, told: false, step: 0, phase2: false, charge: 0, baseSpeed: 0 },
   ];
   private bossHpTotal = 0;
   private bossPct = 0;
@@ -320,6 +370,7 @@ export class Game {
         flown: 0,
         travel: 0,
         pierce: 0,
+        shatter: 1,
         turn: 0,
         splash: 0,
         slowSec: 0,
@@ -352,6 +403,10 @@ export class Game {
         scoreMult: 1,
         pierce: false,
         tick: false,
+        shatter: 1,
+        breakSec: 0,
+        breakFactor: 1,
+        parry: false,
         hit: new Set<number>(),
       });
     }
@@ -367,6 +422,7 @@ export class Game {
       this.orbField.mesh,
       this.fx.group,
     );
+    this.voices = this.presetVoices();
     this.rings.setVoices(this.voices, 0);
 
     const canvas = this.stage.canvas;
@@ -396,8 +452,14 @@ export class Game {
       return;
     }
 
-    this.voices = cloneVoices(INITIAL_VOICES);
+    this.voices = this.presetVoices();
     this.stats = initialStats();
+    this.counts.super = 0;
+    this.counts.just = 0;
+    this.counts.good = 0;
+    this.counts.miss = 0;
+    this.picked = [];
+    this.rerolls = 0;
     this.maxHp = BALANCE.coreMaxHp;
     this.hp = this.maxHp;
     this.score = 0;
@@ -415,7 +477,10 @@ export class Game {
     this.finalClear = false;
     this.picksLeft = 0;
     this.core.set(0, 0, 0);
-    this.coreVel.set(0, 0);
+    this.motion.x = 0;
+    this.motion.z = 0;
+    this.motion.vx = 0;
+    this.motion.vz = 0;
     this.clearKeys();
     this.resTimes.length = 0;
     this.resIndex.length = 0;
@@ -444,6 +509,8 @@ export class Game {
     this.rings.setVoices(this.voices, 0);
     this.rings.setResonance(this.resonanceCount);
     this.audio.setMuted(useGameStore.getState().muted);
+    this.audio.setMusicStage(1, false);
+    this.audio.setIntensity(0);
     this.audio.start({ cycleSec: this.stats.cycleSec, voices: this.voices });
     this.audio.sfxStart();
     this.stage.setPose(GAME_POSE, this.reducedMotion ? 0 : 1.8);
@@ -462,6 +529,9 @@ export class Game {
       bossHp: 0,
       picksLeft: 0,
       picksTotal: 0,
+      rerolls: 0,
+      encore: false,
+      summary: null,
       ...(firstRun ? { hintId: ++this.uiId } : null),
       hp: this.hp,
       maxHp: this.maxHp,
@@ -485,6 +555,7 @@ export class Game {
     if (!card) return;
     this.endPreview();
     this.applyCard(card);
+    this.picked.push(card);
 
     this.audio.sfxCard();
     this.heart.surge = Math.max(this.heart.surge, 0.85);
@@ -522,6 +593,65 @@ export class Game {
       picksLeft: 0,
       picksTotal: 0,
     });
+  }
+
+  /** Deal the cards again: once per stage (and per five Encore waves). The new hand avoids the old one where it can. */
+  rerollCards(): void {
+    if (this.phase !== 'cards' || this.paused || this.rerolls <= 0) return;
+    const offers = rerollOffers(this.offerContext(), useGameStore.getState().offers);
+    if (offers.length === 0) return;
+    this.endPreview();
+    this.rerolls -= 1;
+    this.picksLeft = Math.min(this.picksLeft, offers.length);
+    this.audio.sfxReroll();
+    this.fx.burst(this.core, 10, COLORS.goldWarm, 1.0, 3.2, 0.9);
+    useGameStore.setState({ offers, rerolls: this.rerolls, picksLeft: this.picksLeft });
+  }
+
+  /**
+   * After the last stage: carry on with the same build, HP and score. The boss that just fell
+   * still owes its reward, so the Encore opens on the cards.
+   */
+  continueEncore(): void {
+    if (this.phase !== 'victory') return;
+    this.phase = 'playing';
+    this.finalClear = false;
+    this.inputLockUntilMs = performance.now() + 250;
+    useGameStore.setState({ encore: true, summary: null });
+    this.enterCards();
+    // Every card at its cap: there is nothing to choose, straight on to the next wave.
+    if (this.phase === 'playing') {
+      this.audio.setMusicFocus(true);
+      useGameStore.setState({ phase: 'playing' });
+    }
+  }
+
+  /** The opening rhythm (title screen). The orbits on show change at once; a run in progress keeps its own. */
+  setPreset(index: number): void {
+    const preset = Math.min(PRESETS.length - 1, Math.max(0, Math.round(index)));
+    savePreset(preset);
+    useGameStore.setState({ preset });
+    if (this.phase !== 'title') return;
+    this.voices = this.presetVoices();
+    this.rings.setVoices(this.voices, this.audio.cyclePos());
+    useGameStore.setState({ voices: cloneVoices(this.voices) });
+  }
+
+  /**
+   * Shift every press before it is judged, in steps of 10 ms: positive when the sound reaches
+   * the player late (wireless headphones), so a press that felt on time counts as on time.
+   */
+  nudgeAudioOffset(steps: number): void {
+    const now = Math.round((this.audioOffset * 1000) / AUDIO_OFFSET_STEP_MS) * AUDIO_OFFSET_STEP_MS;
+    const ms = Math.min(AUDIO_OFFSET_MAX_MS, Math.max(-AUDIO_OFFSET_MAX_MS, now + Math.round(steps) * AUDIO_OFFSET_STEP_MS));
+    this.audioOffset = ms / 1000;
+    saveAudioOffset(ms);
+    useGameStore.setState({ audioOffsetMs: ms });
+  }
+
+  private presetVoices(): VoiceCfg[] {
+    const preset = PRESETS[useGameStore.getState().preset] ?? PRESETS[0];
+    return INITIAL_VOICES.map((v, i) => ({ n: preset.beats[i], enabled: v.enabled }));
   }
 
   private offerContext(): OfferContext {
@@ -777,7 +907,7 @@ export class Game {
     this.rings.update(simDt, this.audio.cyclePos(), this.audio.isRunning(), this.stats.cycleSec);
     // The gyroscope rings dim while the pulse recharges and snap back when it is ready.
     this.heart.charge =
-      this.phase === 'playing' ? Math.min(1, Math.max(0, 1 - (this.pulseReadyAt - this.audio.now()) / this.pulseCooldown)) : 1;
+      this.phase === 'playing' ? Math.min(1, Math.max(0, 1 - (this.pulseReadyAt - this.audio.now()) / Math.max(1e-3, this.pulseCooldown))) : 1;
     this.heart.resonance = this.phase === 'gameover' ? 0 : this.combo / BALANCE.combo.steps;
     if (this.phase === 'cards' && simDt > 0) {
       this.updatePreview(simDt);
@@ -806,32 +936,11 @@ export class Game {
    */
   private moveCore(dt: number): void {
     const core = this.core;
-    const vel = this.coreVel;
-    if (dt > 0) {
-      const ix = (this.moveRight ? 1 : 0) - (this.moveLeft ? 1 : 0);
-      const iz = (this.moveDown ? 1 : 0) - (this.moveUp ? 1 : 0);
-      const len = Math.hypot(ix, iz);
-      const k = 1 - Math.exp(-dt * ARENA.moveResponse);
-      vel.x += ((len > 0 ? (ix / len) * ARENA.moveSpeed : 0) - vel.x) * k;
-      vel.y += ((len > 0 ? (iz / len) * ARENA.moveSpeed : 0) - vel.y) * k;
-      core.x += vel.x * dt;
-      core.z += vel.y * dt;
-      const r = Math.hypot(core.x, core.z);
-      if (r > ARENA.moveRadius) {
-        // Slide along the limit instead of sticking to it.
-        const nx = core.x / r;
-        const nz = core.z / r;
-        core.x = nx * ARENA.moveRadius;
-        core.z = nz * ARENA.moveRadius;
-        const out = vel.x * nx + vel.y * nz;
-        if (out > 0) {
-          vel.x -= out * nx;
-          vel.y -= out * nz;
-        }
-      }
-    } else {
-      vel.set(0, 0);
-    }
+    const ix = (this.moveRight ? 1 : 0) - (this.moveLeft ? 1 : 0);
+    const iz = (this.moveDown ? 1 : 0) - (this.moveUp ? 1 : 0);
+    moveStep(this.motion, ix, iz, dt);
+    core.x = this.motion.x;
+    core.z = this.motion.z;
 
     this.rings.group.position.set(core.x, 0, core.z);
     this.heart.group.position.set(core.x, 0, core.z);
@@ -850,6 +959,8 @@ export class Game {
       const index = this.resIndex.shift() as number;
       if (now - time > 0.5) continue;
       this.resNodes.flash(index, 0.8);
+      // With two or three nodes, the last one before the bar line is where a boss gives itself away.
+      if (this.phase === 'playing' && this.resonanceCount > 1 && index === this.resonanceCount - 1) this.bossTell();
       if (this.phase === 'playing' && this.resNodes.nodeWorld(index, this.vA)) {
         // The ripple leaves from the halo outward: it never fills the crystal in.
         this.fx.spawnShockwave({ position: this.vA, color: COLORS.resonance, startRadius: RESONANCE_NODE.convergeTo, endRadius: 1.15, worldWidth: 0.03, duration: 0.42, opacity: 0.34 });
@@ -922,9 +1033,11 @@ export class Game {
         // The song goes on while a card is chosen, and so do the orbs (silent, and there is nothing to hit).
         // Under a hovered card the real nodes throw what that card would give them.
         const card = this.preview;
-        const shown = card !== null && (card.kind === 'power' || (card.kind === 'orb' && card.voice === ev.voice));
+        const shown = card !== null && (card.kind === 'power' || card.kind === 'crescendo' || (card.kind === 'orb' && card.voice === ev.voice));
         if (shown) this.previewFx = true;
-        this.fireNode(ev.voice, wp, k === 0, shown ? this.previewStats : this.stats, true, shown);
+        // Crescendo is shown as it would be with the streak it asks for.
+        const streak = card !== null && card.kind === 'crescendo' ? Math.max(this.streak, BALANCE.cards.crescendoStreak) : this.streak;
+        this.fireNode(ev.voice, wp, k === 0, shown ? this.previewStats : this.stats, true, shown, 1, streak);
       }
     }
 
@@ -939,6 +1052,7 @@ export class Game {
         if (!coincident) {
           this.fx.spawnShockwave({ color: primary, startRadius: 0.52, endRadius: 4.1, worldWidth: 0.06, duration: 0.74, opacity: 0.3 });
         }
+        if (this.phase === 'playing') this.onDownbeat();
       }
     }
 
@@ -989,8 +1103,11 @@ export class Game {
    * @param stats the run's stats, or the previewed ones for a card preview
    * @param ghost it flies and bursts but touches nothing and makes no sound (the card screen)
    * @param demo a card preview's orb: a piercing one sparks where it would pass through enemies
+   * @param boost extra damage factor (the volley that answers a SUPER JUST)
+   * @param streak the streak of JUSTs Crescendo is read against
+   * @param silent no launch note (the volley that answers a SUPER JUST is off the beat: the pulse's chime is its sound)
    */
-  private fireNode(voice: number, from: THREE.Vector3, downbeatNode: boolean, stats: RunStats, ghost: boolean, demo = false): void {
+  private fireNode(voice: number, from: THREE.Vector3, downbeatNode: boolean, stats: RunStats, ghost: boolean, demo = false, boost = 1, streak = this.streak, silent = false): void {
     const spec = ORBS[voice];
     const ring = RING_SPECS[voice];
     const count = orbCount(stats, voice);
@@ -1018,7 +1135,11 @@ export class Game {
       }
     }
 
-    const damage = orbDamage(stats, voice, downbeatNode);
+    const swell = crescendoMult(stats, streak);
+    const damage = orbDamage(stats, voice, downbeatNode) * swell * boost;
+    // A gold heart marks an orb that carries more than its orbit's own: the downbeat node's, a Crescendo's, a SUPER JUST's answer.
+    const gilded = downbeatNode || swell > 1 || boost > 1;
+    const shatter = voice === 0 ? shatterMult(stats) : 1;
     // The gold node's orb is the same orb, a little larger.
     const radius = orbRadius(stats, voice) * (downbeatNode ? 1.2 : 1);
     const speed = orbSpeed(stats, voice);
@@ -1055,6 +1176,7 @@ export class Game {
       o.flown = 0;
       o.travel = spec.travel;
       o.pierce = pierce;
+      o.shatter = shatter;
       // Turn rate follows speed, so a faster orb flies the same curve instead of overshooting.
       o.turn = spec.turn * (speed / spec.speed);
       o.splash = splash;
@@ -1069,13 +1191,19 @@ export class Game {
       o.nextPop = 1.3;
       o.hit.length = 0;
       // The body is the orbit's own colour; a gold heart marks the downbeat node's orb.
-      this.orbField.spawn(slot, from.x, from.y, from.z, radius, ring.primary, downbeatNode ? COLORS.goldWarm : ring.bright);
+      this.orbField.spawn(slot, from.x, from.y, from.z, radius, ring.primary, gilded ? COLORS.goldWarm : ring.bright);
     }
 
     // Muzzle: a few sparks thrown the way the orb left.
     this.vB.set(hx * 2.4, 0.3, hz * 2.4);
     this.fx.burst(from, downbeatNode ? 6 : 4, ring.primary, 0.5, 1.7, 0.75, this.vB);
-    if (!ghost) this.audio.sfxOrb(voice, downbeatNode);
+    if (!ghost && !silent) this.audio.sfxOrb(voice, downbeatNode);
+  }
+
+  /** Resonant Shatter landing: the slowed enemy cracks in orbit C's colour. */
+  private shatterFx(e: Enemy): void {
+    this.fx.burst(e.pos, 5, RING_SPECS[2].primary, 0.7, 2.6, 0.8);
+    this.fx.spawnShockwave({ position: e.pos, color: RING_SPECS[2].primary, startRadius: 0.1, endRadius: ENEMY_SPECS[e.kind].size * 2.2 + 0.2, worldWidth: 0.03, duration: 0.3, opacity: 0.4 });
   }
 
   /**
@@ -1179,10 +1307,13 @@ export class Game {
           if (qx * qx + qz * qz > reach * reach) continue;
           if (o.hit.indexOf(e.uid) >= 0) continue;
           // Fresh shards of a Splitter cannot be hit yet: fly on through them.
-          if (e.kind === KIND.mite && e.age < SPLITTER.graceSec) continue;
+          if (miteShielded(e.kind, e.age)) continue;
           if (o.splash === 0) {
             this.fx.burst(e.pos, 4, RING_SPECS[o.voice].primary, 0.6, 2.2, 0.8);
-            this.damageEnemy(e, o.damage, RING_SPECS[o.voice].primary, BALANCE.node.knockback, 1, ORBS[o.voice].armorPierce);
+            // Resonant Shatter: what orbit C has slowed, orbit A breaks.
+            const shattered = o.shatter > 1 && e.slow > 0;
+            if (shattered) this.shatterFx(e);
+            this.damageEnemy(e, shattered ? o.damage * o.shatter : o.damage, RING_SPECS[o.voice].primary, BALANCE.node.knockback, 1, ORBS[o.voice].armorPierce);
             if (o.pierce > 0) {
               o.pierce--;
               o.hit.push(e.uid);
@@ -1259,10 +1390,11 @@ export class Game {
   private triggerCoincidence(ev: BeatEvent): void {
     if (Math.abs(ev.time - this.lastCoincidenceTime) < 0.015) return;
     // A burst right on the heels of the last one is weaker: it has not had a cycle to recharge.
-    const wait = (ev.time - this.lastCoincidenceTime) / (this.stats.cycleSec * BALANCE.burst.rechargeCycles);
-    const charge = Math.sqrt(Math.min(1, Math.max(0, wait)));
+    const charge = burstCharge(ev.time - this.lastCoincidenceTime, this.stats.cycleSec);
     this.lastCoincidenceTime = ev.time;
     const voices = ev.coincidence + 1;
+    // A burst that had its whole cycle to charge, or all three orbits together after a real wait: the grand one.
+    const grand = isGrandBurst(voices, charge);
     const live = this.phase === 'playing';
     const radius = burstRadius(this.stats);
 
@@ -1309,19 +1441,38 @@ export class Game {
         scoreMult: 1,
         pierce: true,
         tick: false,
+        shatter: 1,
+        // Cadence Break: the burst leaves armour cut for a while.
+        breakSec: cadenceSec(this.stats),
+        breakFactor: cadenceFactor(this.stats),
+        parry: false,
       },
       0.06,
       0.42 * (0.4 + 0.6 * charge),
     );
-    // Each aligned node also forks a bolt into the nearest enemy.
+    // Each aligned node also forks a bolt into the nearest enemy — a grand burst into the nearest two.
+    const strike = BALANCE.burst.strikeDamage * power * crescendoMult(this.stats, this.streak);
     for (let a = 0; a < n; a++) {
       const node = this.aligned[a];
-      const target = this.enemies.nearest(node.pos, BALANCE.burst.strikeRange);
-      if (!target) continue;
-      this.fx.spawnArc({ from: node.pos, to: target.pos, arch: 0.4, color: COLORS.goldWarm, duration: 0.44, opacity: 0.55, halfWidth: 0.05, jitter: 0.22 });
-      this.damageEnemy(target, BALANCE.burst.strikeDamage * power, COLORS.goldWarm, BALANCE.burst.strikeKnockback * charge, 1, true);
+      const found = this.acquire(node.pos, BALANCE.burst.strikeRange, grand ? BALANCE.burst.grandForks : 1);
+      // Read the targets out first: striking one may change the list.
+      const first = found > 0 ? this.targets[0] : null;
+      const second = found > 1 ? this.targets[1] : null;
+      if (first) this.burstBolt(node.pos, first, strike, charge, 0.05);
+      if (second && second.active) this.burstBolt(node.pos, second, strike, charge, 0.035);
+    }
+    if (grand) {
+      // A short flourish: one more thin ring of gold close round the heart (no further push).
+      this.fx.spawnShockwave({ color: COLORS.goldWarm, startRadius: WAVE_START, endRadius: 2.6, worldWidth: 0.03, duration: 0.5, delay: 0.1, opacity: 0.3, follow: true });
+      this.rings.flashAll(0.3);
     }
     this.stage.addShake((0.045 + 0.03 * (voices - 2)) * charge);
+  }
+
+  /** One fork of a burst's lightning, from an aligned node into an enemy. */
+  private burstBolt(from: THREE.Vector3, target: Enemy, damage: number, charge: number, halfWidth: number): void {
+    this.fx.spawnArc({ from, to: target.pos, arch: 0.4, color: COLORS.goldWarm, duration: 0.44, opacity: 0.55, halfWidth, jitter: 0.22 });
+    this.damageEnemy(target, damage, COLORS.goldWarm, BALANCE.burst.strikeKnockback * charge, 1, true);
   }
 
   // ---------------------------------------------------------------------------
@@ -1337,23 +1488,25 @@ export class Game {
 
     const P = BALANCE.pulse;
     const C = BALANCE.combo;
-    // Judged against the nearest resonance-node crossing, analytically from the audio clock.
-    const near = this.audio.nearestResonance(judgeTime);
-    const off = near ? Math.abs(near.delta) : Infinity;
-    const judge: Judgement =
-      off <= P.superJustWindowSec ? 'super' : off <= P.justWindowSec ? 'just' : off <= P.goodWindowSec ? 'good' : 'miss';
+    // Judged against the nearest resonance-node crossing, analytically from the audio clock
+    // (less the player's audio latency setting).
+    const judged = judgeTime - this.audioOffset;
+    const near = this.audio.nearestResonance(judged);
+    const judge: Judgement = near ? judgePulse(near.delta) : 'miss';
     const superJust = judge === 'super';
-    const just = superJust || judge === 'just';
+    const just = isJust(judge);
+    this.counts[judge] += 1;
 
     // The multiplier: JUST climbs a step (and this very pulse already has it), GOOD holds, MISS slips a few steps — never back to the floor at once.
-    if (just) this.combo = Math.min(C.steps, this.combo + 1);
-    else if (judge === 'miss') this.combo = Math.max(0, this.combo - C.missDrop);
+    const comboBefore = this.combo;
+    this.combo = nextCombo(this.combo, judge);
     const mult = comboMult(this.combo);
     const charge = this.combo / C.steps;
+    // The song answers the multiplier: more of it as the pulse climbs, less after a MISS.
+    if (this.combo !== comboBefore) this.audio.setIntensity(charge);
 
     // The streak counts JUSTs in a row: GOOD keeps it, only a MISS clears it.
-    if (just) this.streak += 1;
-    else if (judge === 'miss') this.streak = 0;
+    this.streak = nextStreak(this.streak, judge);
     if (this.streak > this.bestStreak) {
       this.bestStreak = this.streak;
       saveBestStreak(this.bestStreak);
@@ -1363,13 +1516,8 @@ export class Game {
     const radius = this.pulseReach(judge, this.combo, this.stats);
     const damage = P.damage * mult * (just ? pulseDamageMult(this.stats) * (superJust ? P.superJustMult : 1) : judge === 'miss' ? P.missDamage : 1);
     const duration = P.durationSec + P.durationPerUnit * radius;
-    this.pulseCooldown = P.cooldownSec * (just ? P.justCooldownFactor : 1);
-    if (near) {
-      // The recharge always ends before the next node's window opens: a press
-      // (even a mistimed one just ahead of a node) never costs the next JUST.
-      const upcoming = judgeTime + near.delta + (judge === 'miss' && near.delta > 0 ? 0 : near.interval);
-      this.pulseCooldown = Math.max(0.05, Math.min(this.pulseCooldown, upcoming - P.goodWindowSec - 0.02 - now));
-    }
+    // The recharge never keeps the player out of a node still to come (sim/rules.ts).
+    this.pulseCooldown = pulseCooldown(now, judged, judge, near ? near.delta : null, near ? near.interval : 0);
     this.pulseReadyAt = now + this.pulseCooldown;
 
     // One wave: the ring that is drawn is the front that strikes.
@@ -1383,6 +1531,12 @@ export class Game {
         scoreMult: superJust ? 3 : just ? 2 : 1,
         pierce: false,
         tick: true,
+        // Resonant Shatter: a JUST breaks what orbit C has slowed.
+        shatter: just ? shatterMult(this.stats) : 1,
+        // Cadence Break and the counter belong to the dead centre alone.
+        breakSec: superJust ? cadenceSec(this.stats) : 0,
+        breakFactor: cadenceFactor(this.stats),
+        parry: superJust,
       },
       just ? 0.085 : judge === 'good' ? 0.075 : 0.06,
       just ? 0.62 : judge === 'good' ? 0.56 : 0.4,
@@ -1413,6 +1567,21 @@ export class Game {
         this.rings.flashAll(0.5);
         this.rings.meridianGlow = 1;
         this.stage.addShake(0.05);
+        // And every orbit answers: its downbeat node throws one more orb along its spoke, a little
+        // stronger than an ordinary one (gold-cored; not the doubled orb the downbeat itself throws).
+        for (let v = 0; v < this.voices.length; v++) {
+          if (!this.voices[v].enabled) continue;
+          const wp = this.rings.nodeWorld(v, 0, this.vA);
+          if (wp) this.fireNode(v, wp, false, this.stats, false, false, P.superVolleyMult, this.streak, true);
+        }
+      }
+      // Beat step: a JUST with a direction held throws the heart that way.
+      const ix = (this.moveRight ? 1 : 0) - (this.moveLeft ? 1 : 0);
+      const iz = (this.moveDown ? 1 : 0) - (this.moveUp ? 1 : 0);
+      if (beatStep(this.motion, ix, iz)) {
+        this.audio.sfxStep();
+        this.vB.set(-this.motion.vx * 0.3, 0.2, -this.motion.vz * 0.3);
+        this.fx.burst(this.core, 4, COLORS.resonance, 0.8, 2.4, 0.7, this.vB);
       }
     } else if (judge === 'good') {
       this.fx.burst(this.core, 8, COLORS.pulse, 1.2, 3.0, 0.95);
@@ -1432,6 +1601,8 @@ export class Game {
         kind: judge,
         text: superJust ? 'SUPER JUST!' : just ? 'JUST!' : judge === 'good' ? 'GOOD' : 'MISS',
         tail: `×${mult.toFixed(1)}`,
+        // Which side of the node the press fell on, for the ones that were off.
+        ...(!just && near ? { timing: near.delta > 0 ? ('EARLY' as const) : ('LATE' as const) } : null),
       },
     });
   }
@@ -1471,6 +1642,10 @@ export class Game {
     slot.scoreMult = o.scoreMult;
     slot.pierce = o.pierce;
     slot.tick = o.tick;
+    slot.shatter = o.shatter;
+    slot.breakSec = o.breakSec;
+    slot.breakFactor = o.breakFactor;
+    slot.parry = o.parry;
     this.fx.spawnShockwave({ color: ringColor, startRadius: WAVE_START, endRadius: o.endRadius, worldWidth: ringWidth, duration: o.duration, opacity: ringOpacity, follow: true, sustain: true });
   }
 
@@ -1485,6 +1660,7 @@ export class Game {
     applyCardStats(copyStats(this.stats, this.previewStats), card);
     this.previewTick = 0.12;
     this.previewBeat = -1;
+    this.previewStage = 0;
     const voice = card.voice;
     switch (card.kind) {
       case 'beat':
@@ -1496,6 +1672,10 @@ export class Game {
         break;
       case 'unlock':
         if (voice !== undefined) this.ghosts.show(voice, this.voices[voice].n, { polygon: true, comet: true, hologram: true });
+        break;
+      case 'tempo':
+        // A ghost comet on every orbit, running at the tempo the card would set, beside the real one.
+        for (let v = 0; v < this.voices.length; v++) if (this.voices[v].enabled) this.ghosts.show(v, this.voices[v].n, { comet: true });
         break;
       case 'guard': {
         const after = guardHeal(this.hp, this.maxHp);
@@ -1531,8 +1711,70 @@ export class Game {
     if (!card) return;
     const next = this.previewStats;
     const cyclePos = this.audio.cyclePos();
+    // Accelerando's ghost comets ride the new cycle length, read off the same clock as everything else.
+    let ghostPos = cyclePos;
+    let ghostCycle = this.stats.cycleSec;
 
     switch (card.kind) {
+      case 'tempo': {
+        const turns = this.audio.now() / next.cycleSec;
+        ghostPos = turns - Math.floor(turns);
+        ghostCycle = next.cycleSec;
+        break;
+      }
+      case 'shatter': {
+        // Two beats: orbit C's splash catches something, then orbit A's orb breaks it.
+        this.previewTick -= dt;
+        if (this.previewTick > 0) break;
+        this.previewFx = true;
+        const rose = RING_SPECS[2].primary;
+        if (this.previewStage === 0) {
+          this.previewStage = 1;
+          this.previewTick = 0.4;
+          const node = this.rings.nodeWorld(2, 0, this.vA);
+          if (!node) break;
+          // Where orbit C's orb would burst: out along its downbeat spoke.
+          const dx = node.x - this.core.x;
+          const dz = node.z - this.core.z;
+          const dl = Math.hypot(dx, dz) || 1;
+          this.previewAt.set(node.x + (dx / dl) * ORBS[2].travel * 0.5, 0.04, node.z + (dz / dl) * ORBS[2].travel * 0.5);
+          const reach = splashRadius(next);
+          this.fx.spawnDome({ position: this.previewAt, radius: reach, color: rose, duration: 0.42, opacity: 0.42 });
+          this.fx.spawnShockwave({ position: this.previewAt, color: rose, startRadius: reach * 0.3, endRadius: reach, worldWidth: 0.045, duration: 0.3, opacity: 0.5 });
+        } else {
+          this.previewStage = 0;
+          this.previewTick = 1.3;
+          const from = this.rings.nodeWorld(0, 0, this.vA);
+          if (!from) break;
+          const amber = RING_SPECS[0].primary;
+          this.fx.spawnArc({ from, to: this.previewAt, arch: 0.25, color: amber, duration: 0.4, opacity: 0.5, halfWidth: 0.04 });
+          this.vC.copy(this.previewAt);
+          this.vC.y = ORB_FLOOR_Y;
+          this.fx.burst(this.vC, 4 + 3 * next.shatterLevel, rose, 0.7, 2.8, 0.85);
+          this.fx.burst(this.vC, 4, amber, 0.6, 2.2, 0.8);
+          this.fx.spawnShockwave({ position: this.previewAt, color: rose, startRadius: 0.1, endRadius: 0.9 + 0.35 * next.shatterLevel, worldWidth: 0.03, duration: 0.32, opacity: 0.45 });
+        }
+        break;
+      }
+      case 'cadence': {
+        this.previewTick -= dt;
+        if (this.previewTick <= 0) {
+          // The burst goes out, and armour comes off behind it: a violet ring trailing the gold, thinner and fainter the more is cut.
+          this.previewTick = 1.6;
+          this.previewFx = true;
+          const reach = burstRadius(next);
+          this.fx.spawnShockwave({ color: COLORS.goldWarm, startRadius: WAVE_START, endRadius: reach, worldWidth: 0.07, duration: BALANCE.burst.durationSec, opacity: 0.45, follow: true, sustain: true });
+          this.fx.spawnShockwave({ color: COLORS.armor, startRadius: WAVE_START, endRadius: reach * 0.92, worldWidth: 0.02 + 0.03 * cadenceFactor(next), duration: BALANCE.burst.durationSec + 0.25, delay: 0.12, opacity: 0.25 + 0.3 * cadenceFactor(next), follow: true });
+          // Armour chipping off where the front passes the orbits' downbeat spokes.
+          for (let v = 0; v < this.voices.length; v++) {
+            if (!this.voices[v].enabled) continue;
+            const node = this.rings.nodeWorld(v, 0, this.vA);
+            if (node) this.fx.burst(node, 4, COLORS.armor, 0.6, 2.2, 0.85);
+          }
+          this.heart.coincidence = Math.max(this.heart.coincidence, 0.4);
+        }
+        break;
+      }
       case 'unlock': {
         // The orbit that is not there yet throws its orbs from its ghost nodes, on the beats it would have.
         const voice = card.voice;
@@ -1585,7 +1827,7 @@ export class Game {
       default:
         break;
     }
-    this.ghosts.update(this.animTime, cyclePos, this.stats.cycleSec);
+    this.ghosts.update(this.animTime, ghostPos, ghostCycle);
   }
 
   /** Grand Unison preview: a ghost of the burst at its upgraded radius. No sound, no damage. */
@@ -1624,8 +1866,8 @@ export class Game {
         const x = Math.sin(s.theta) * rad;
         const z = -Math.cos(s.theta) * rad;
         if (ENEMY_SPECS[s.kind].boss) {
-          // A boss keeps its own HP and never speeds up with the wave.
-          const boss = this.enemies.spawn(s.kind, x, z, 1, 1);
+          // A boss keeps its own HP (an Encore's comes back tougher) and never speeds up with the wave.
+          const boss = this.enemies.spawn(s.kind, x, z, wave.bossHpMult, 1);
           if (boss) this.bossArrive(boss);
         } else {
           this.enemies.spawn(s.kind, x, z, wave.hpMult, wave.speedMult);
@@ -1638,7 +1880,8 @@ export class Game {
     if (this.phase !== 'playing') return;
 
     this.stepOrbs(dt);
-    if (wave) this.updateBosses(dt, wave);
+    this.updateBosses(dt);
+    this.lendArmour();
 
     for (const w of this.damageWaves) {
       if (!w.active) continue;
@@ -1652,12 +1895,24 @@ export class Game {
         if (!e.active || e.r > radius || w.hit.has(e.uid)) continue;
         w.hit.add(e.uid);
         struck++;
+        // Read before the wave pushes it: a boss caught mid-charge or about to strike is countered.
+        const parried = w.parry && this.parryable(e);
+        // Cadence Break: its armour is cut before this very hit lands.
+        if (w.breakSec > 0 && (e.armor > 0 || e.lent > 0)) {
+          if (e.breakSec <= 0) this.fx.burst(e.pos, 5, COLORS.armor, 0.6, 2.2, 0.85);
+          e.breakSec = Math.max(e.breakSec, w.breakSec);
+          e.breakFactor = w.breakFactor;
+        }
         // A wave with no damage (the heart's unarmed recoil) only pushes.
-        if (w.damage > 0) this.damageEnemy(e, w.damage, w.color, w.knockback, w.scoreMult, w.pierce);
-        else {
+        if (w.damage > 0) {
+          const shattered = w.shatter > 1 && e.slow > 0;
+          if (shattered) this.shatterFx(e);
+          this.damageEnemy(e, shattered ? w.damage * w.shatter : w.damage, w.color, w.knockback, w.scoreMult, w.pierce);
+        } else {
           e.knock = Math.max(e.knock, w.knockback / ENEMY_SPECS[e.kind].mass);
           e.flash = Math.max(e.flash, 0.4);
         }
+        if (parried && e.active) this.counter(e);
       }
       if (struck > 0 && w.tick) this.audio.sfxWaveHit(struck);
       if (prog >= 1) {
@@ -1716,10 +1971,12 @@ export class Game {
   private damageEnemy(e: Enemy, amount: number, color: number, knockback: number, scoreMult: number, pierce = false): void {
     if (!e.active) return;
     // A freshly split Mite cannot be caught by the same blast that broke its Splitter.
-    if (e.kind === KIND.mite && e.age < SPLITTER.graceSec) return;
+    if (miteShielded(e.kind, e.age)) return;
     const spec = ENEMY_SPECS[e.kind];
-    const blocked = e.armor > 0 && !pierce;
-    e.hp -= blocked ? amount * (1 - e.armor) : amount;
+    // Its own armour or a Siphon's loan, less whatever a Cadence Break has cut.
+    const armor = effectiveArmor(e.armor, e.lent, e.breakSec, e.breakFactor);
+    const blocked = armor > 0 && !pierce;
+    e.hp -= armorDamage(amount, armor, pierce);
     // A boss is hit constantly: a full white flash every time would hide it.
     e.flash = Math.max(e.flash, blocked ? 0.35 : spec.boss ? 0.4 : 0.85);
     e.knock = Math.max(e.knock, knockback / spec.mass);
@@ -1809,8 +2066,9 @@ export class Game {
     slot.phase2 = false;
     slot.charge = 0;
     slot.baseSpeed = boss.speed;
-    // The second twin acts half an interval after the first, so their rows alternate.
-    slot.timer = boss.kind === KIND.prism ? BOSS.prismEverySec * (first ? 0.5 : 1) : boss.kind === KIND.overlord ? BOSS.overlordEverySec * 0.6 : BOSS.summonEverySec * 0.5;
+    // Counted in downbeats from the moment it is close enough. The second twin starts one behind, so their rows alternate.
+    slot.left = bossFirstWait(boss.kind, first);
+    slot.told = false;
     this.bossHpTotal += boss.maxHp;
     this.bossPct = 100;
     this.bossKilled = false;
@@ -1830,8 +2088,8 @@ export class Game {
     useGameStore.setState({ boss: spec.name, bossHp: 100, banner: { id: ++this.uiId, text: spec.name.toUpperCase(), sub } });
   }
 
-  /** Each boss acts on its own clock once it is close enough to the heart. */
-  private updateBosses(dt: number, wave: WavePlan): void {
+  /** What a boss does between bar lines: its charge runs out, and the Poly-Overlord armours up at half HP. */
+  private updateBosses(dt: number): void {
     for (const slot of this.bosses) {
       const boss = slot.enemy;
       if (!boss) continue;
@@ -1844,24 +2102,120 @@ export class Game {
         if (slot.charge <= 0) boss.speed = slot.baseSpeed;
       }
       if (boss.kind === KIND.overlord && !slot.phase2 && boss.hp <= boss.maxHp * BOSS.overlordPhase2At) this.overlordArmour(boss, slot);
-      if (boss.r > BOSS.summonInsideRadius) continue;
-      slot.timer -= dt;
-      if (slot.timer > 0) continue;
+    }
+  }
 
-      switch (boss.kind) {
-        case KIND.prism:
-          // A row of Drifters; the last twin standing sends them faster.
-          slot.timer = BOSS.prismEverySec * (this.liveBosses() === 1 ? BOSS.prismLoneFactor : 1);
-          this.bossSummon(boss, wave, KIND.drifter, BOSS.prismRow, 0.2);
-          break;
-        case KIND.overlord:
-          slot.timer = BOSS.overlordEverySec * (slot.phase2 ? BOSS.overlordPhase2Factor : 1);
-          this.overlordAct(boss, slot, wave);
-          break;
-        default:
-          slot.timer = BOSS.summonEverySec;
-          this.bossSummon(boss, wave, KIND.swarmer, BOSS.summonCount, 0.16);
-          break;
+  /**
+   * The bar line. Striders take their step, and every boss close enough to the heart counts
+   * one downbeat off: bosses act on the downbeat, a set number of cycles apart, and always
+   * after a warning (one cycle before with a single resonance node, at the last node before
+   * the bar line with two or three).
+   */
+  private onDownbeat(): void {
+    for (const e of this.enemies.list) {
+      if (!e.active) continue;
+      const stride = ENEMY_SPECS[e.kind].stride;
+      if (stride <= 0) continue;
+      // A lunge toward the heart that dies away like a knockback does (a hit cancels it).
+      e.knock = -stride * (e.slow > 0 ? this.enemies.slowFactor : 1);
+      e.flash = Math.max(e.flash, 0.3);
+    }
+
+    const wave = this.wave;
+    if (!wave) return;
+    let warned = false;
+    for (const slot of this.bosses) {
+      const boss = slot.enemy;
+      if (!boss || !boss.active || boss.uid !== slot.uid) continue;
+      if (boss.r > BOSS.summonInsideRadius) continue;
+      slot.left = bossDownbeat(slot.left, slot.told);
+      if (slot.left === 0) {
+        slot.left = bossPeriod(boss.kind, this.liveBosses() === 1, slot.phase2);
+        slot.told = false;
+        switch (boss.kind) {
+          case KIND.prism:
+            // A row of Drifters; the last twin standing sends one every cycle.
+            this.bossSummon(boss, wave, KIND.drifter, BOSS.prismRow, 0.2);
+            break;
+          case KIND.overlord:
+            this.overlordAct(boss, slot, wave);
+            break;
+          default:
+            this.bossSummon(boss, wave, KIND.swarmer, BOSS.summonCount, 0.16);
+            break;
+        }
+      }
+      // One resonance node per cycle: the downbeat before the action is the warning.
+      if (this.resonanceCount === 1 && !slot.told && bossTells(slot.left) && boss.active) {
+        this.warnOf(slot, boss);
+        warned = true;
+      }
+    }
+    if (warned) this.audio.sfxBossTell();
+  }
+
+  /** The last resonance node before the bar line: every boss about to act on it gives itself away. */
+  private bossTell(): void {
+    let warned = false;
+    for (const slot of this.bosses) {
+      const boss = slot.enemy;
+      if (!boss || !boss.active || boss.uid !== slot.uid) continue;
+      if (slot.told || !bossTells(slot.left) || boss.r > BOSS.summonInsideRadius) continue;
+      this.warnOf(slot, boss);
+      warned = true;
+    }
+    if (warned) this.audio.sfxBossTell();
+  }
+
+  private warnOf(slot: BossSlot, boss: Enemy): void {
+    slot.told = true;
+    boss.flash = Math.max(boss.flash, 0.55);
+    const size = ENEMY_SPECS[boss.kind].size;
+    this.fx.spawnShockwave({ position: boss.pos, color: COLORS.noise, startRadius: size * 0.6, endRadius: size * 2.4, worldWidth: 0.05, duration: 0.55, opacity: 0.6 });
+    this.fx.spawnShockwave({ position: boss.pos, color: COLORS.armor, startRadius: size * 0.5, endRadius: size * 1.7, worldWidth: 0.035, duration: 0.5, delay: 0.12, opacity: 0.45 });
+  }
+
+  /** Whether a SUPER JUST wave reaching this enemy counters it (bosses only: mid-charge, or about to strike the heart). */
+  private parryable(e: Enemy): boolean {
+    const spec = ENEMY_SPECS[e.kind];
+    if (!spec.boss) return false;
+    let charging = false;
+    for (const slot of this.bosses) if (slot.enemy === e && slot.uid === e.uid && slot.charge > 0) charging = true;
+    return canParry(charging, e.r, spec.size, e.knock);
+  }
+
+  /** COUNTER: the boss's charge (or the blow it was about to land) is broken, and it is thrown back, slowed and hurt. */
+  private counter(boss: Enemy): void {
+    for (const slot of this.bosses) {
+      if (slot.enemy !== boss || slot.uid !== boss.uid) continue;
+      slot.charge = 0;
+      boss.speed = slot.baseSpeed;
+    }
+    boss.knock = Math.max(boss.knock, BOSS.parryKnock);
+    boss.slow = Math.max(boss.slow, BOSS.parryStunSec);
+    this.audio.sfxCounter();
+    this.stage.addShake(0.14);
+    this.fx.spawnArc({ from: this.core, to: boss.pos, arch: 0.3, color: COLORS.resonance, duration: 0.45, opacity: 0.55, halfWidth: 0.04, jitter: 0.12 });
+    this.fx.spawnShockwave({ position: boss.pos, color: COLORS.resonance, startRadius: 0.4, endRadius: 3.4, worldWidth: 0.06, duration: 0.6, opacity: 0.5 });
+    this.fx.burst(boss.pos, 14, COLORS.goldWarm, 1.2, 4.2, 1.0);
+    useGameStore.setState({ callout: { id: ++this.uiId, kind: 'super', text: 'COUNTER!' } });
+    this.damageEnemy(boss, BOSS.parryDamage, COLORS.resonance, 0, 3, true);
+  }
+
+  /** A Siphon lends armour to whatever stands inside its aura (bosses and other Siphons excepted). */
+  private lendArmour(): void {
+    const list = this.enemies.list;
+    for (const s of list) {
+      if (!s.active) continue;
+      const aura = ENEMY_SPECS[s.kind].aura;
+      if (aura <= 0) continue;
+      for (const e of list) {
+        if (!e.active || e === s) continue;
+        const spec = ENEMY_SPECS[e.kind];
+        if (spec.boss || spec.aura > 0) continue;
+        const dx = e.pos.x - s.pos.x;
+        const dz = e.pos.z - s.pos.z;
+        if (dx * dx + dz * dz <= aura * aura) e.lent = SIPHON.lingerSec;
       }
     }
   }
@@ -1888,7 +2242,7 @@ export class Game {
     const step = slot.step++ % 4;
     switch (step) {
       case 0:
-        this.bossSummon(boss, wave, KIND.swarmer, slot.phase2 ? 5 : 4, 0.2);
+        this.bossSummon(boss, wave, KIND.swarmer, BOSS.overlordSwarm[slot.phase2 ? 1 : 0], 0.2);
         break;
       case 1:
         // Slides round the heart: the orbits have to turn to follow it.
@@ -1898,12 +2252,12 @@ export class Game {
         this.fx.spawnShockwave({ position: boss.pos, color: COLORS.armor, startRadius: 0.4, endRadius: 3.2, worldWidth: 0.09, duration: 0.7, opacity: 0.7 });
         break;
       case 2:
-        this.bossSummon(boss, wave, KIND.splitter, 2, 0.22);
+        this.bossSummon(boss, wave, KIND.splitter, BOSS.overlordSplitters, 0.22);
         break;
       default:
         // Lunges at the heart for a moment.
         boss.speed = slot.baseSpeed * BOSS.overlordCharge;
-        slot.charge = 1.3;
+        slot.charge = BOSS.overlordChargeSec;
         boss.flash = 0.7;
         this.audio.sfxBossArrive();
         this.fx.spawnShockwave({ position: boss.pos, color: COLORS.noise, startRadius: 0.4, endRadius: 3.6, worldWidth: 0.11, duration: 0.8, opacity: 0.75 });
@@ -1991,7 +2345,20 @@ export class Game {
     const G = BALANCE.guard;
     const reach = guardRadius(this.stats);
     this.spawnWave(
-      { duration: G.durationSec, endRadius: reach, damage: guardDamage(this.stats), knockback: guardKnockback(this.stats), color: COLORS.pulse, scoreMult: 1, pierce: true, tick: false },
+      {
+        duration: G.durationSec,
+        endRadius: reach,
+        damage: guardDamage(this.stats),
+        knockback: guardKnockback(this.stats),
+        color: COLORS.pulse,
+        scoreMult: 1,
+        pierce: true,
+        tick: false,
+        shatter: 1,
+        breakSec: 0,
+        breakFactor: 1,
+        parry: false,
+      },
       0.09,
       0.7,
       COLORS.noise,
@@ -2023,10 +2390,21 @@ export class Game {
     this.warnedPhase = -1;
     this.bossKilled = false;
     this.clearBosses();
+    // The song follows the stage, and leans on its pedal while a boss is on the field.
+    this.audio.setMusicStage(wave.stage, wave.boss !== null);
+    // One redraw of the cards per stage (per five waves of the Encore).
+    if (wave.waveInStage === 1) this.rerolls = 1;
 
     const perStage = STAGES.wavesPerStage;
     let banner: { id: number; text: string; sub: string };
-    if (wave.waveInStage === 1) {
+    if (wave.encore) {
+      if (wave.waveInStage === 1) this.enterStage(wave.stage);
+      banner = {
+        id: ++this.uiId,
+        text: `ENCORE · WAVE ${index}`,
+        sub: wave.boss !== null ? `${ENEMY_SPECS[wave.boss].name.toUpperCase()} RETURNS` : `${wave.spawns.length} NOISE${wave.intro ? ` · NEW ${wave.intro.toUpperCase()}` : ''}`,
+      };
+    } else if (wave.waveInStage === 1) {
       const nodes = this.enterStage(wave.stage);
       banner = { id: ++this.uiId, text: `STAGE ${wave.stage}`, sub: `RESONANCE NODE ×${nodes} · WAVE 1/${perStage}` };
     } else {
@@ -2036,7 +2414,7 @@ export class Game {
         sub: wave.boss !== null ? `STAGE ${wave.stage} · BOSS` : `STAGE ${wave.stage} · ${wave.spawns.length} NOISE${wave.intro ? ` · NEW ${wave.intro.toUpperCase()}` : ''}`,
       };
     }
-    useGameStore.setState({ wave: index, banner });
+    useGameStore.setState({ wave: index, banner, rerolls: this.rerolls });
   }
 
   /**
@@ -2098,7 +2476,7 @@ export class Game {
     // Stage clear: the heart is made whole before whatever comes next.
     this.hp = this.maxHp;
     this.heart.health = 1;
-    if (wave.stage >= STAGES.count) {
+    if (this.waveIndex === LAST_WAVE) {
       this.finalClear = true;
       this.clearTimer = 3.0;
       this.audio.sfxVictory();
@@ -2108,7 +2486,7 @@ export class Game {
       this.audio.sfxWaveClear();
       useGameStore.setState({
         hp: this.hp,
-        banner: { id: ++this.uiId, text: `STAGE ${wave.stage} CLEAR`, sub: `CORE RESTORED · ENCORE — CHOOSE ${BOSS.rewardPicks} CARDS` },
+        banner: { id: ++this.uiId, text: wave.encore ? 'BOSS DOWN' : `STAGE ${wave.stage} CLEAR`, sub: `CORE RESTORED · ENCORE — CHOOSE ${BOSS.rewardPicks} CARDS` },
       });
     }
   }
@@ -2126,7 +2504,12 @@ export class Game {
     const best = Math.max(prevBest, this.score);
     if (best > prevBest) saveBest(best);
     this.scoreDirty = false;
-    useGameStore.setState({ phase: 'victory', score: this.score, best, banner: null, callout: null, offers: [], boss: null, bossHp: 0 });
+    useGameStore.setState({ phase: 'victory', score: this.score, best, banner: null, callout: null, offers: [], boss: null, bossHp: 0, summary: this.summary() });
+  }
+
+  /** How the run went, for the result screen. */
+  private summary(): RunSummary {
+    return { super: this.counts.super, just: this.counts.just, good: this.counts.good, miss: this.counts.miss, cards: this.picked.slice() };
   }
 
   private enterCards(): void {
@@ -2135,45 +2518,35 @@ export class Game {
     this.clearOrbs();
     this.clearKeys();
     const offers = rollOffers(this.offerContext());
+    if (offers.length === 0) {
+      // Every card is at its cap (a long Encore): nothing to choose, so no intermission.
+      this.phase = 'playing';
+      this.bossKilled = false;
+      this.nextWaveTimer = 1.5;
+      return;
+    }
     // Breaking a boss earns an encore: more than one of the three cards.
     this.picksLeft = Math.min(offers.length, this.bossKilled ? BOSS.rewardPicks : 1);
     this.bossKilled = false;
     // Slide the orbits up: the cards take the bottom of the screen and preview on the live scene.
     this.stage.setLift(CARD_VIEW_LIFT, this.reducedMotion);
     this.audio.setMusicFocus(false);
-    useGameStore.setState({ phase: 'cards', offers, banner: null, callout: null, picksLeft: this.picksLeft, picksTotal: this.picksLeft });
+    useGameStore.setState({ phase: 'cards', offers, banner: null, callout: null, picksLeft: this.picksLeft, picksTotal: this.picksLeft, rerolls: this.rerolls });
   }
 
   private applyCard(card: CardDef): void {
     const s = this.stats;
-    let rhythmChanged = false;
-    applyCardStats(s, card);
-    switch (card.kind) {
-      case 'beat':
-        if (card.voice !== undefined && this.voices[card.voice].n < MAX_BEATS) {
-          this.voices[card.voice].n += 1;
-          rhythmChanged = true;
-        }
-        break;
-      case 'unlock':
-        if (card.voice !== undefined) {
-          this.voices[card.voice].enabled = true;
-          rhythmChanged = true;
-        }
-        break;
-      case 'orb':
-        this.enemies.slowFactor = slowFactor(s);
-        break;
-      case 'guard': {
-        const after = guardHeal(this.hp, this.maxHp);
-        this.hp = after.hp;
-        this.maxHp = after.maxHp;
-        this.heart.health = this.hp / this.maxHp;
-        break;
-      }
-      default:
-        break;
-    }
+    // One place changes a run for a card: stats, beats, unlocks, tempo and the heart's HP (sim/cards.ts).
+    const build = this.build;
+    build.voices = this.voices;
+    build.stats = s;
+    build.hp = this.hp;
+    build.maxHp = this.maxHp;
+    const rhythmChanged = applyCardToRun(build, card);
+    this.hp = build.hp;
+    this.maxHp = build.maxHp;
+    this.heart.health = this.hp / this.maxHp;
+    this.enemies.slowFactor = slowFactor(s);
 
     if (rhythmChanged) {
       // Phase-continuous: the music never restarts, the new rhythm just begins.
@@ -2215,6 +2588,7 @@ export class Game {
     this.streak = 0;
     this.clearBosses();
 
+    this.audio.setIntensity(0);
     this.audio.sfxGameOver();
     this.audio.fadeOutMusic(1.7);
     this.heart.hurt = 1;
@@ -2240,6 +2614,7 @@ export class Game {
       streak: 0,
       boss: null,
       bossHp: 0,
+      summary: this.summary(),
     });
   }
 }

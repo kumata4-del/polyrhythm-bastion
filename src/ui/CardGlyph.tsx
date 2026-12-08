@@ -110,6 +110,47 @@ function StatGlyph({ card }: { card: CardDef }) {
           <path d="M6 32h8M50 32h8M32 6v8M32 50v8" opacity={0.7} />
         </>
       );
+    case 'tempo':
+      // Accelerando: the comet further round its orbit, and the mark for "faster".
+      return (
+        <>
+          <circle cx={C} cy={C} r={22} opacity={0.35} />
+          <path d="M32 10A22 22 0 0 1 51.05 21" strokeWidth={1.8} />
+          <circle cx={51.05} cy={21} r={3.2} fill="currentColor" stroke="none" />
+          <path d="M22 25l7 7-7 7M33 25l7 7-7 7" opacity={0.9} />
+        </>
+      );
+    case 'shatter':
+      // Resonant Shatter: a crystal held in the slow ring, cracked from top to bottom.
+      return (
+        <>
+          <circle cx={C} cy={C} r={25} opacity={0.4} strokeDasharray="2 4" />
+          <path d="M32 12l13 20-13 20-13-20z" opacity={0.85} />
+          <path d="M32 12l-4 14 7 6-6 8 3 12" strokeWidth={1.5} />
+          <path d="M8 32h7M49 32h7" opacity={0.7} />
+        </>
+      );
+    case 'cadence':
+      // Cadence Break: the armour ring in pieces, struck through.
+      return (
+        <>
+          <path d="M32 20l10 12-10 12-10-12z" opacity={0.6} />
+          <path d="M12.27 24.82A21 21 0 0 1 39.18 12.27" />
+          <path d="M51.73 24.82A21 21 0 0 1 39.18 51.73" />
+          <path d="M24.82 51.73A21 21 0 0 1 12.27 39.18" opacity={0.5} />
+          <path d="M11 53L53 11" strokeWidth={1.6} />
+        </>
+      );
+    case 'crescendo':
+      // Crescendo: the hairpin, and the orbs swelling along it.
+      return (
+        <>
+          <path d="M8 32L56 15M8 32L56 49" />
+          {[21, 31, 41, 51].map((x, i) => (
+            <circle key={x} cx={x} cy={C} r={1.6 + i * 1.1} fill="currentColor" fillOpacity={0.3 + i * 0.12} strokeWidth={0.8} />
+          ))}
+        </>
+      );
     default:
       // Sostenuto: the heart mended, inside the ring it throws back.
       return (

@@ -1,11 +1,8 @@
+import { PRESETS } from '../game/config';
 import { useGameStore } from '../store';
 import { gameRef } from './gameRef';
 
-const MOTIF = [
-  { n: 3, tone: 'text-voice-a' },
-  { n: 4, tone: 'text-voice-b' },
-  { n: 5, tone: 'text-voice-c' },
-] as const;
+const TONES = ['text-voice-a', 'text-voice-b', 'text-voice-c'] as const;
 
 /**
  * First-run overlay. The whole screen is one button: the click both unlocks
@@ -15,6 +12,9 @@ export function TitleOverlay() {
   const phase = useGameStore((s) => s.phase);
   const best = useGameStore((s) => s.best);
   const audioOk = useGameStore((s) => s.audioOk);
+  // The opening rhythm: the motif under the title shows the one that is chosen.
+  const preset = useGameStore((s) => s.preset);
+  const beats = (PRESETS[preset] ?? PRESETS[0]).beats;
   const open = phase === 'title';
 
   return (
@@ -41,12 +41,36 @@ export function TitleOverlay() {
             <span className="glow-strong block pl-[0.7em] text-[clamp(20px,4.4vw,54px)] tracking-[0.7em] text-unison">Bastion</span>
           </h1>
           <div className="mt-8 flex animate-rise-in flex-col items-center gap-[11px] [animation-delay:260ms]" aria-hidden="true">
-            {MOTIF.map((row) => (
-              <div key={row.n} className={`relative flex w-52 justify-between ${row.tone} before:absolute before:inset-x-0 before:top-1/2 before:h-px before:bg-current before:opacity-25`}>
-                {Array.from({ length: row.n + 1 }, (_, i) => (
-                  <span key={i} className={`relative h-[5px] w-[5px] rounded-full bg-current shadow-[0_0_8px_currentColor] ${i === row.n ? 'invisible' : ''}`} />
+            {beats.map((n, v) => (
+              <div key={v} className={`relative flex w-52 justify-between ${TONES[v]} before:absolute before:inset-x-0 before:top-1/2 before:h-px before:bg-current before:opacity-25`}>
+                {Array.from({ length: n + 1 }, (_, i) => (
+                  <span key={i} className={`relative h-[5px] w-[5px] rounded-full bg-current shadow-[0_0_8px_currentColor] ${i === n ? 'invisible' : ''}`} />
                 ))}
               </div>
+            ))}
+          </div>
+          <div role="radiogroup" aria-label="開始時のリズム" className="pointer-events-auto mt-5 flex animate-rise-in flex-wrap items-center justify-center gap-x-2 [animation-delay:340ms]">
+            {PRESETS.map((p, i) => (
+              <button
+                key={p.name}
+                type="button"
+                role="radio"
+                aria-checked={i === preset}
+                disabled={!open}
+                onClick={(e) => {
+                  // The screen behind is one big start button: choosing a rhythm must not start the run.
+                  e.stopPropagation();
+                  gameRef.current?.setPreset(i);
+                }}
+                className={`hud-label flex min-h-9 items-baseline gap-[0.7em] px-3 transition-colors duration-200 hover:text-ink focus-visible:text-ink focus-visible:underline focus-visible:underline-offset-4 focus-visible:outline-none ${
+                  i === preset ? 'glow text-unison' : 'text-ink-dim'
+                }`}
+              >
+                <span className="font-mono text-[11px] tracking-[0.08em] tabular-nums">
+                  {p.beats[0]} : {p.beats[1]}
+                </span>
+                {p.name}
+              </button>
             ))}
           </div>
         </div>
@@ -65,7 +89,7 @@ export function TitleOverlay() {
             <dt className="hud-label text-ink-soft">Wheel / Q · E / Drag</dt>
             <dd>軌道を回し、ノードを敵の群れへ向ける</dd>
             <dt className="hud-label text-ink-soft">Click / Space</dt>
-            <dd>白金の共鳴ノードに合わせて拍パルス — ジャストで威力・範囲 2倍</dd>
+            <dd>白金の共鳴ノードに合わせて拍パルス — JUST ほど波が大きく、続けると倍率 ×2.0 まで</dd>
           </dl>
           {best > 0 && (
             <p className="hud-label">

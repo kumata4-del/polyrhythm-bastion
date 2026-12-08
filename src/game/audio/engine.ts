@@ -1,4 +1,4 @@
-import type { VoiceCfg } from '../config';
+import { MUSIC, type VoiceCfg } from '../config';
 import { PhaseModel, VOICE_COUNT, type BeatEvent, type NearestBeat, type NearestResonance, type PhaseConfig } from './phaseModel';
 
 const SCHEDULER_INTERVAL_MS = 25;
@@ -9,6 +9,43 @@ const MASTER_GAIN = Math.pow(0.8, 1.35) * 0.85;
 
 /** D major pentatonic, D5 upward. Manual-action SFX stay inside it. */
 const PENTATONIC = [587.33, 659.25, 739.99, 880.0, 987.77, 1174.66, 1318.51, 1479.98];
+
+const hz = (semitone: number): number => MUSIC.rootHz * Math.pow(2, semitone / 12);
+
+/** What one orbit plays through one chord: its beat-0 note, and the tones its other beats walk. */
+interface VoiceLine {
+  home: number;
+  pool: number[];
+  homeIdx: number;
+}
+
+interface ChordTable {
+  /** The chord's root in the bass register. */
+  bass: number;
+  lines: VoiceLine[];
+  /** Voicing of the Coincidence chord, low to high. */
+  stack: number[];
+}
+
+function buildChord(chord: { readonly root: number; readonly home: readonly number[]; readonly tones: readonly number[] }): ChordTable {
+  const lines: VoiceLine[] = MUSIC.registers.map(([lo, hi], v) => {
+    const semis: number[] = [];
+    for (let s = lo; s <= hi; s++) {
+      if (chord.tones.includes((((s % 12) + 12) % 12) as never)) semis.push(s);
+    }
+    let homeIdx = 0;
+    for (let i = 1; i < semis.length; i++) {
+      if (Math.abs(semis[i] - chord.home[v]) < Math.abs(semis[homeIdx] - chord.home[v])) homeIdx = i;
+    }
+    return { home: hz(chord.home[v]), pool: semis.map(hz), homeIdx };
+  });
+  const bass = hz(chord.root);
+  const mid = lines[1].pool;
+  return { bass, lines, stack: [bass / 2, bass, mid[0], mid[Math.min(1, mid.length - 1)], mid[Math.min(2, mid.length - 1)], lines[2].home] };
+}
+
+/** Every chord of every stage's progression, worked out once: nothing is allocated when a beat is scheduled. */
+const SONG: ChordTable[][] = MUSIC.progressions.map((prog) => prog.map((name) => buildChord(MUSIC.chords[name])));
 
 interface ToneOpts {
   type?: OscillatorType;
@@ -36,6 +73,8 @@ export class AudioEngine {
   private musicFilter: BiquadFilterNode | null = null;
   private sfxBus: GainNode | null = null;
   private sessionBus: GainNode | null = null;
+  /** The fine layer that joins the beats at a high pulse multiplier; it fades as a whole when the multiplier drops. */
+  private layerBus: GainNode | null = null;
   private noise: AudioBuffer | null = null;
   private activeSources: AudioScheduledSourceNode[] = [];
 
@@ -49,6 +88,11 @@ export class AudioEngine {
   private lastWaveHitSfx = -Infinity;
   private lastSplashSfx = -Infinity;
   private muted = false;
+  /** Which progression plays (0..2 = Stage 1..3) and whether a boss is on the field. */
+  private musicStage = 0;
+  private bossMusic = false;
+  /** The pulse multiplier, 0..1 of its range. */
+  private intensity = 0;
   private frozenPos = 0;
   /** While true, scheduled sources are one-shots that outlive the music bus. */
   private inSfx = false;
@@ -144,6 +188,10 @@ export class AudioEngine {
     bus.gain.setValueAtTime(1, t);
     bus.connect(this.musicFilter);
     this.sessionBus = bus;
+    const layer = ctx.createGain();
+    layer.gain.setValueAtTime(this.intensity >= MUSIC.tickFrom ? 1 : 0, t);
+    layer.connect(bus);
+    this.layerBus = layer;
     this.lastChordTime = -Infinity;
     this.frozenPos = 0;
 
@@ -196,6 +244,7 @@ export class AudioEngine {
     const ctx = this.ctx;
     this.ctx = null;
     this.sessionBus = null;
+    this.layerBus = null;
     this.activeSources.length = 0;
     if (ctx && ctx.state !== 'closed') void ctx.close();
   }
@@ -259,6 +308,31 @@ export class AudioEngine {
     this.master.gain.setTargetAtTime(muted ? 0 : MASTER_GAIN, t, 0.015);
   }
 
+  /**
+   * Which stage's progression the orbits play (1..3), and whether a boss is on the field
+   * (a low pedal joins the downbeat). Takes effect from the next beat that is scheduled.
+   */
+  setMusicStage(stage: number, boss: boolean): void {
+    this.musicStage = Math.min(SONG.length - 1, Math.max(0, Math.round(stage) - 1));
+    this.bossMusic = boss;
+  }
+
+  /**
+   * How far up the pulse multiplier is (0..1). From ×1.5 a fine tick rides every beat, at
+   * ×2.0 an octave sparkle joins it; when the multiplier drops the layer falls away at once.
+   * Call it when the multiplier changes — never per frame.
+   */
+  setIntensity(level: number): void {
+    const next = Math.min(1, Math.max(0, level));
+    const was = this.intensity >= MUSIC.tickFrom;
+    const now = next >= MUSIC.tickFrom;
+    this.intensity = next;
+    if (was === now || !this.ctx || !this.layerBus) return;
+    const t = this.ctx.currentTime;
+    this.layerBus.gain.cancelScheduledValues(t);
+    this.layerBus.gain.setTargetAtTime(now ? 1 : 0, t, now ? 0.12 : 0.04);
+  }
+
   /** false = music recedes behind a low-pass (card selection), true = full. */
   setMusicFocus(focused: boolean): void {
     if (!this.ctx || !this.musicFilter) return;
@@ -287,6 +361,7 @@ export class AudioEngine {
     const ctx = this.ctx;
     const old = this.sessionBus;
     this.sessionBus = null;
+    this.layerBus = null;
     const sources = this.activeSources.slice();
     this.activeSources.length = 0;
     if (!ctx) return;
@@ -384,39 +459,42 @@ export class AudioEngine {
   // Voices (ported from the reference visualiser)
   // -------------------------------------------------------------------------
 
-  /** Voice A: warm low wooden pluck (marimba). */
-  private playVoiceA(time: number, down: boolean, dest: AudioNode): void {
+  /** Voice A: warm low wooden pluck (marimba). `freq` is its fundamental. */
+  private playVoiceA(time: number, down: boolean, dest: AudioNode, freq: number): void {
     const t = Math.max(this.now(), time);
-    this.tone({ freq: 293.66, t, atk: 0.002, dec: down ? 0.34 : 0.25, gain: down ? 0.34 : 0.25, dest });
-    this.tone({ freq: 146.83, t, atk: 0.003, dec: down ? 0.28 : 0.16, gain: down ? 0.16 : 0.055, dest });
+    this.tone({ freq, t, atk: 0.002, dec: down ? 0.34 : 0.25, gain: down ? 0.34 : 0.25, dest });
+    this.tone({ freq: freq / 2, t, atk: 0.003, dec: down ? 0.28 : 0.16, gain: down ? 0.16 : 0.055, dest });
+    // The mallet's click stays where it is: it is the wood, not the note.
     this.tone({ freq: 1170.0, t, atk: 0.001, dec: 0.042, gain: down ? 0.1 : 0.07, dest });
     this.noiseBurst(t, dest, 'bandpass', down ? 1420 : 1260, 3.2, down ? 0.14 : 0.09, 0.0012, 0.017);
   }
 
   /** Voice B: crisp higher pluck (kalimba). */
-  private playVoiceB(time: number, down: boolean, dest: AudioNode): void {
+  private playVoiceB(time: number, down: boolean, dest: AudioNode, freq: number): void {
     const ctx = this.ctx;
     if (!ctx) return;
     const t = Math.max(ctx.currentTime, time);
-    this.tone({ freq: 440.0, t, atk: 0.002, dec: down ? 0.29 : 0.21, gain: down ? 0.25 : 0.19, dest });
+    this.tone({ freq, t, atk: 0.002, dec: down ? 0.29 : 0.21, gain: down ? 0.25 : 0.19, dest });
     const lp = ctx.createBiquadFilter();
     lp.type = 'lowpass';
     lp.frequency.setValueAtTime(2800, t);
     lp.connect(dest);
-    this.tone({ type: 'triangle', freq: 880.0, t, atk: 0.0015, dec: down ? 0.085 : 0.065, gain: down ? 0.085 : 0.06, dest: lp });
-    this.tone({ freq: 1760.0, endFreq: 880.0, sweepSec: 0.009, t, atk: 0.001, dec: 0.024, gain: down ? 0.065 : 0.045, dest });
+    this.tone({ type: 'triangle', freq: freq * 2, t, atk: 0.0015, dec: down ? 0.085 : 0.065, gain: down ? 0.085 : 0.06, dest: lp });
+    this.tone({ freq: freq * 4, endFreq: freq * 2, sweepSec: 0.009, t, atk: 0.001, dec: 0.024, gain: down ? 0.065 : 0.045, dest });
   }
 
   /** Voice C: crystalline bell with inharmonic shimmer partials. */
-  private playVoiceC(time: number, down: boolean, dest: AudioNode): void {
+  private playVoiceC(time: number, down: boolean, dest: AudioNode, freq: number): void {
     const t = Math.max(this.now(), time);
-    this.tone({ freq: 739.99, t, atk: 0.0015, dec: down ? 0.6 : 0.48, gain: down ? 0.155 : 0.12, dest });
-    this.tone({ freq: 1482.5, t, atk: 0.0015, dec: down ? 0.38 : 0.3, gain: down ? 0.062 : 0.046, dest });
-    this.tone({ freq: 2039.4, t, atk: 0.001, dec: 0.16, gain: down ? 0.032 : 0.022, dest });
+    this.tone({ freq, t, atk: 0.0015, dec: down ? 0.6 : 0.48, gain: down ? 0.155 : 0.12, dest });
+    this.tone({ freq: freq * 2.0034, t, atk: 0.0015, dec: down ? 0.38 : 0.3, gain: down ? 0.062 : 0.046, dest });
+    this.tone({ freq: freq * 2.756, t, atk: 0.001, dec: 0.16, gain: down ? 0.032 : 0.022, dest });
+    // The last stage leans on the bell's third partial: the same notes, a harder light.
+    if (this.musicStage >= 2) this.tone({ type: 'triangle', freq: freq * 3, t, atk: 0.001, dec: 0.1, gain: 0.012, dest });
   }
 
-  /** Coincidence: Dmaj9 chord, once per simultaneous timestamp, with a soft kick underneath. */
-  private playCoincidenceChord(time: number, down: boolean, voices: number, dest: AudioNode): void {
+  /** Coincidence: the chord of the moment, once per simultaneous timestamp, with a soft kick underneath. */
+  private playCoincidenceChord(time: number, down: boolean, voices: number, dest: AudioNode, chord: ChordTable): void {
     const ctx = this.ctx;
     if (!ctx) return;
     const t = Math.max(ctx.currentTime, time);
@@ -426,20 +504,19 @@ export class AudioEngine {
     lp.Q.setValueAtTime(0.7, t);
     lp.connect(dest);
 
-    // D3 D4 A4 C#5 E5 F#5 on the downbeat; a lighter upper voicing elsewhere.
-    const notes = down ? [146.83, 293.66, 440.0, 554.37, 659.25, 739.99] : [293.66, 440.0, 554.37, 587.33, 739.99];
+    // The whole voicing on the downbeat (low root and all); elsewhere a lighter one without the low root.
+    const notes = chord.stack;
     const decay = down ? 0.78 : 0.54;
     const lift = voices >= 3 ? 1.25 : 1;
     const perNote = (down ? 0.062 : 0.052) * lift;
-    for (let i = 0; i < notes.length; i++) {
-      const isSeventh = notes[i] === 554.37;
+    for (let i = down ? 0 : 1; i < notes.length; i++) {
       this.tone({
         type: i === 1 || i === 2 ? 'triangle' : 'sine',
         freq: notes[i],
         t,
         atk: 0.014,
         dec: decay,
-        gain: isSeventh ? perNote * 0.6 : perNote,
+        gain: perNote,
         dest: lp,
       });
     }
@@ -456,16 +533,53 @@ export class AudioEngine {
     this.tone({ freq: 4698.64, t: time, atk: 0.001, dec: 0.08, gain: 0.012, dest });
   }
 
+  /**
+   * One beat of one orbit. The chord changes once a cycle, four cycles round (the stage picks
+   * which four); beat 0 lands on the orbit's home note in that chord and the other beats walk
+   * the chord's tones by the orbit's motif — offset by how many beats the orbit has, so one
+   * more beat is a new phrase, not the old one with a note stuck on.
+   */
   private playBeat(ev: BeatEvent): void {
     const dest = this.sessionBus;
     if (!this.ctx || !dest) return;
-    if (ev.voice === 0) this.playVoiceA(ev.time, ev.isDownbeat, dest);
-    else if (ev.voice === 1) this.playVoiceB(ev.time, ev.isDownbeat, dest);
-    else this.playVoiceC(ev.time, ev.isDownbeat, dest);
+    const prog = SONG[this.musicStage];
+    const chord = prog[ev.cycle % prog.length];
+    const line = chord.lines[ev.voice];
+    let freq = line.home;
+    if (ev.beatIndex > 0) {
+      const motif = MUSIC.motifs[ev.voice];
+      const n = Math.round(ev.beatIndex / Math.max(1e-6, ev.cyclePos));
+      freq = line.pool[(line.homeIdx + motif[(ev.beatIndex - 1 + n) % motif.length]) % line.pool.length];
+    }
+    if (ev.voice === 0) this.playVoiceA(ev.time, ev.isDownbeat, dest, freq);
+    else if (ev.voice === 1) this.playVoiceB(ev.time, ev.isDownbeat, dest, freq);
+    else this.playVoiceC(ev.time, ev.isDownbeat, dest, freq);
+
+    if (ev.voice === 0 && ev.isDownbeat) {
+      const t = Math.max(this.now(), ev.time);
+      // Later stages put a low octave under the bar line; a boss adds a held D below everything.
+      const sub = MUSIC.subGain[this.musicStage];
+      if (sub > 0) this.tone({ freq: chord.bass / 4 >= 40 ? chord.bass / 4 : chord.bass / 2, t, atk: 0.006, dec: 0.7, gain: sub, dest });
+      if (this.bossMusic) {
+        this.tone({ freq: MUSIC.rootHz / 4, t, atk: 0.01, dec: 1.5, gain: MUSIC.bossPedalGain, dest });
+        this.tone({ type: 'triangle', freq: (MUSIC.rootHz / 4) * 3, t, atk: 0.01, dec: 0.5, gain: MUSIC.bossPedalGain * 0.14, dest });
+      }
+    }
+
+    // The player is in the pocket: a fine tick rides every beat, and at the top an octave sparkle with it.
+    const layer = this.layerBus;
+    if (layer && this.intensity >= MUSIC.tickFrom) {
+      const t = Math.max(this.now(), ev.time);
+      const u = (this.intensity - MUSIC.tickFrom) / Math.max(1e-6, 1 - MUSIC.tickFrom);
+      this.noiseBurst(t, layer, 'highpass', 9200, 0.7, 0.011 + 0.007 * u, 0.001, 0.028);
+      if (this.intensity >= MUSIC.sparkleFrom) {
+        this.tone({ freq: freq * (ev.voice === 0 ? 4 : 2), t, atk: 0.001, dec: 0.22, gain: 0.02, dest: layer });
+      }
+    }
 
     if (ev.coincidence > 0 && Math.abs(ev.time - this.lastChordTime) > CHORD_DEDUP_WINDOW_SEC) {
       this.lastChordTime = ev.time;
-      this.playCoincidenceChord(ev.time, ev.isDownbeat, ev.coincidence + 1, dest);
+      this.playCoincidenceChord(ev.time, ev.isDownbeat, ev.coincidence + 1, dest, chord);
     }
   }
 
@@ -597,6 +711,45 @@ export class AudioEngine {
       if (t - this.lastSplashSfx < 0.06) return;
       this.lastSplashSfx = t;
       this.noiseBurst(t, dest, 'bandpass', 760, 0.9, 0.035, 0.003, 0.14, 260);
+    });
+  }
+
+  /** A boss is about to act (one node crossing ahead): a single low blip that bends up into the tritone. */
+  sfxBossTell(): void {
+    this.sfx((dest, t) => {
+      this.tone({ type: 'triangle', freq: 146.83, endFreq: 207.65, sweepSec: 0.12, t, atk: 0.004, dec: 0.2, gain: 0.075, dest });
+      this.noiseBurst(t, dest, 'bandpass', 900, 1.6, 0.03, 0.002, 0.07, 1800);
+    });
+  }
+
+  /** COUNTER: a boss's attack broken by a SUPER JUST. A bright D major chord, struck all at once. */
+  sfxCounter(): void {
+    this.sfx((dest, t) => {
+      const chord = [293.66, 587.33, 739.99, 880.0, 1174.66, 1479.98];
+      for (let i = 0; i < chord.length; i++) {
+        this.tone({ type: i % 2 === 0 ? 'triangle' : 'sine', freq: chord[i], t: t + 0.004 * i, atk: 0.002, dec: 0.7, gain: 0.07, dest });
+      }
+      this.tone({ freq: 196, endFreq: 73.42, sweepSec: 0.12, t, atk: 0.002, dec: 0.4, gain: 0.36, dest });
+      this.noiseBurst(t, dest, 'highpass', 6000, 0.7, 0.09, 0.001, 0.18);
+      this.noiseBurst(t, dest, 'bandpass', 1200, 0.8, 0.1, 0.002, 0.12, 3400);
+    });
+  }
+
+  /** Beat step: the heart darts. Air, no pitch. */
+  sfxStep(): void {
+    this.sfx((dest, t) => {
+      this.noiseBurst(t, dest, 'bandpass', 700, 1.2, 0.04, 0.004, 0.12, 2600);
+    });
+  }
+
+  /** The cards are dealt again. */
+  sfxReroll(): void {
+    this.sfx((dest, t) => {
+      const arp = [739.99, 587.33, 440.0, 587.33, 880.0];
+      for (let i = 0; i < arp.length; i++) {
+        this.tone({ type: 'triangle', freq: arp[i], t: t + i * 0.035, atk: 0.003, dec: 0.22, gain: 0.06, dest });
+      }
+      this.noiseBurst(t, dest, 'highpass', 6500, 0.6, 0.03, 0.004, 0.18);
     });
   }
 

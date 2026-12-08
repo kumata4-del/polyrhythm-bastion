@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { beatBus } from '../game/bus';
 import { BALANCE, STAGES } from '../game/config';
-import { stageOf, waveInStage } from '../game/sim/waves';
+import { LAST_WAVE, stageOf, waveInStage } from '../game/sim/waves';
 import { useGameStore } from '../store';
 import { gameRef } from './gameRef';
 
@@ -21,14 +21,19 @@ function Vitals() {
   // Sostenuto card hovered: the pips it would give back blink, and the ones it would add appear.
   const healPreview = useGameStore((s) => s.healPreview);
   const maxHpPreview = useGameStore((s) => s.maxHpPreview);
+  // Past the last stage the run is counted in waves alone.
+  const encore = wave > LAST_WAVE;
 
   return (
     <div className="absolute left-[max(1.5rem,env(safe-area-inset-left))] top-[max(1.25rem,env(safe-area-inset-top))] flex flex-col gap-3.5">
       <div>
-        <div className="hud-label">Stage {stageOf(wave)} · Wave</div>
-        <div className="glow mt-1 flex items-baseline gap-1.5 font-mono font-light leading-none tabular-nums" aria-label={`ステージ ${stageOf(wave)}、ウェーブ ${waveInStage(wave)} / ${STAGES.wavesPerStage}`}>
-          <span className="text-[40px] text-ink">{waveInStage(wave)}</span>
-          <span className="text-lg text-ink-dim">/{STAGES.wavesPerStage}</span>
+        <div className="hud-label">{encore ? 'Encore · Wave' : `Stage ${stageOf(wave)} · Wave`}</div>
+        <div
+          className="glow mt-1 flex items-baseline gap-1.5 font-mono font-light leading-none tabular-nums"
+          aria-label={encore ? `アンコール、ウェーブ ${wave}` : `ステージ ${stageOf(wave)}、ウェーブ ${waveInStage(wave)} / ${STAGES.wavesPerStage}`}
+        >
+          <span className="text-[40px] text-ink">{encore ? wave : waveInStage(wave)}</span>
+          {!encore && <span className="text-lg text-ink-dim">/{STAGES.wavesPerStage}</span>}
         </div>
       </div>
 
@@ -245,6 +250,7 @@ function Callout() {
     >
       <span>{callout.text}</span>
       {callout.tail && <span className="font-mono text-[0.92em] font-normal tracking-[0.06em] tabular-nums">{callout.tail}</span>}
+      {callout.timing && <span className="text-[0.72em] font-normal tracking-[0.24em] opacity-70">{callout.timing}</span>}
     </div>
   );
 }

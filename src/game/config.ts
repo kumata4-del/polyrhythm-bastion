@@ -51,6 +51,16 @@ export const INITIAL_VOICES: readonly VoiceCfg[] = [
 
 export const MAX_BEATS = 9;
 
+/** The cycle never gets shorter than this, whatever is taken (Accelerando stops above it). */
+export const MIN_CYCLE_SEC = 2.0;
+
+/** Opening rhythms offered on the title screen: beats of orbit A / B, and of C once it is awakened. */
+export const PRESETS = [
+  { name: 'Standard', beats: [3, 4, 5] },
+  { name: 'Syncopated', beats: [3, 5, 7] },
+  { name: 'Dense', beats: [4, 5, 6] },
+] as const;
+
 export const BALANCE = {
   cycleSec: 3.2,
   coreMaxHp: 10,
@@ -104,6 +114,14 @@ export const BALANCE = {
     superJustWindowSec: 0.045,
     /** Extra damage factor of a SUPER JUST on top of JUST. */
     superJustMult: 1.3,
+    /**
+     * A SUPER JUST is answered by the orbits: the downbeat node (12 o'clock) of every sounding
+     * orbit throws one more orb along its spoke at once, this much stronger than an ordinary
+     * orb of that orbit (not the doubled downbeat orb). Only ever the reward for a manual
+     * SUPER JUST — nothing fires it by itself. Three nodes a cycle in Stage 3 means three
+     * volleys a cycle for a perfect player, so it stays close to one plain orb per orbit.
+     */
+    superVolleyMult: 1.2,
     /** The wave takes durationSec + durationPerUnit × radius to reach its full size: a wide one is seen crossing the field. */
     durationSec: 0.3,
     durationPerUnit: 0.05,
@@ -140,6 +158,19 @@ export const BALANCE = {
     strikeKnockback: 0.8,
     /** Each aligned node forks a bolt into the nearest enemy within this distance. */
     strikeRange: 3.4,
+    /**
+     * A burst that had its whole recharge (a rhythm whose orbits meet once a cycle), or one in
+     * which all three orbits meet, forks: each aligned node strikes this many enemies instead of
+     * one, with a gold flourish. Damage and knockback of the wave itself do not change.
+     */
+    grandCharge: 0.99,
+    /**
+     * A triple unison counts as grand only with at least this charge (0.7 ≈ half a cycle's
+     * wait). Without it an equal rhythm such as 5 : 5 : 5 — a triple unison on every beat —
+     * would fork on every beat: twice the lightning for no aim and no timing.
+     */
+    grandTripleCharge: 0.7,
+    grandForks: 2,
   },
   /** Per-pick effect of each upgrade card. Every card is meant to be worth about the same. */
   cards: {
@@ -184,6 +215,23 @@ export const BALANCE = {
     guardMaxLevel: 3,
     /** The third orbit is a milestone, not a wave-1 pick. */
     unlockFromWave: 3,
+    /** Accelerando: the whole cycle shortens by this factor per pick (3.20 → 2.75 → 2.37 s), never below MIN_CYCLE_SEC. */
+    accelMult: 0.86,
+    accelMaxLevel: 2,
+    /** Resonant Shatter: a slowed enemy takes this much more per pick from orbit A's orb and from a JUST pulse. */
+    shatterAdd: 0.45,
+    shatterMaxLevel: 2,
+    /** Cadence Break: a SUPER JUST pulse or a Coincidence Burst cuts armour to this share, for this long (by pick). */
+    cadenceSec: [4, 7],
+    cadenceArmorFactor: [0.5, 0],
+    cadenceMaxLevel: 2,
+    cadenceFromWave: 3,
+    /** Crescendo: while the streak holds at `crescendoStreak` or more, orbs and burst bolts gain this per pick; more again at the peak. */
+    crescendoAdd: 0.2,
+    crescendoPeakAdd: 0.15,
+    crescendoStreak: 5,
+    crescendoPeakStreak: 10,
+    crescendoMaxLevel: 2,
   },
 } as const;
 
@@ -275,6 +323,12 @@ export const ARENA = {
   moveSpeed: 4.6,
   /** How quickly the heart reaches travel speed and stops (1/s). */
   moveResponse: 9,
+  /**
+   * Beat step: a JUST while a move key is held kicks the heart this much faster along its
+   * heading, for an instant (it eases back to travel speed at `moveResponse`). Never past `stepMaxSpeed`.
+   */
+  stepBoost: 6.5,
+  stepMaxSpeed: 10.5,
   /** The camera trails this share of the heart's offset, at this rate (1/s). */
   cameraFollow: 0.5,
   cameraRate: 2.4,
@@ -295,13 +349,15 @@ export const SECTORS = {
 
 /**
  * 0 Drifter / 1 Swarmer / 2 Bastion / 3 Splitter / 4 Mite (a Splitter fragment) /
- * 5 Dissonance Core / 6 Twin Prism / 7 Poly-Overlord (the three stage bosses).
+ * 5 Dissonance Core / 6 Twin Prism / 7 Poly-Overlord (the three stage bosses) /
+ * 8 Strider / 9 Siphon (from Stage 2).
  */
-export type EnemyKind = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7;
+export type EnemyKind = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
 
-export const KIND = { drifter: 0, swarmer: 1, bastion: 2, splitter: 3, mite: 4, boss: 5, prism: 6, overlord: 7 } as const;
+export const KIND = { drifter: 0, swarmer: 1, bastion: 2, splitter: 3, mite: 4, boss: 5, prism: 6, overlord: 7, strider: 8, siphon: 9 } as const;
 
-export type EnemyShape = 'octa' | 'tetra' | 'cube' | 'dodeca' | 'icosa' | 'prism';
+/** `shard` is a tall thin octahedron (a needle), `gem` a wide flat one. */
+export type EnemyShape = 'octa' | 'tetra' | 'cube' | 'dodeca' | 'icosa' | 'prism' | 'shard' | 'gem';
 
 export interface EnemySpec {
   kind: EnemyKind;
@@ -325,6 +381,12 @@ export interface EnemySpec {
   boss: boolean;
   /** Wears the violet counter-rotating cage. */
   cage: boolean;
+  /** Steps toward the heart on every downbeat with this much thrust (0 = it does not). Slowed, it steps shorter. */
+  stride: number;
+  /** Stops at its holding distance (SIPHON.holdMin…holdMax) for this many seconds before it comes on (0 = never stops). */
+  hold: number;
+  /** While it lives, enemies within this radius of it wear SIPHON.armor (0 = none). */
+  aura: number;
   /** Wire edge, hot edge and the two body tones (facing / grazing), all linear RGB hex. */
   edge: number;
   hot: number;
@@ -334,22 +396,36 @@ export interface EnemySpec {
 
 export const ENEMY_SPECS: readonly EnemySpec[] = [
   // Drifter — the standard noise: a red octahedron.
-  { kind: 0, name: 'Drifter', shape: 'octa', hp: 3, speed: 0.76, speedJitter: 0.08, coreDamage: 1, score: 10, size: 0.42, spin: 2.0, mass: 1, armor: 0, weight: 1, boss: false, cage: false, edge: 0xff3048, hot: 0xff9a8a, bodyA: 0x4d091c, bodyB: 0x1c051a },
+  { kind: 0, name: 'Drifter', shape: 'octa', hp: 3, speed: 0.76, speedJitter: 0.08, coreDamage: 1, score: 10, size: 0.42, spin: 2.0, mass: 1, armor: 0, weight: 1, boss: false, cage: false, stride: 0, hold: 0, aura: 0, edge: 0xff3048, hot: 0xff9a8a, bodyA: 0x4d091c, bodyB: 0x1c051a },
   // Swarmer — small, fast, fragile, flies in formation: a sharp yellow-orange tetrahedron.
-  { kind: 1, name: 'Swarmer', shape: 'tetra', hp: 1, speed: 1.26, speedJitter: 0.02, coreDamage: 1, score: 6, size: 0.3, spin: 4.2, mass: 0.7, armor: 0, weight: 0, boss: false, cage: false, edge: 0xffc818, hot: 0xfff3a8, bodyA: 0x5a2c00, bodyB: 0x261000 },
+  { kind: 1, name: 'Swarmer', shape: 'tetra', hp: 1, speed: 1.26, speedJitter: 0.02, coreDamage: 1, score: 6, size: 0.3, spin: 4.2, mass: 0.7, armor: 0, weight: 0, boss: false, cage: false, stride: 0, hold: 0, aura: 0, edge: 0xffc818, hot: 0xfff3a8, bodyA: 0x5a2c00, bodyB: 0x261000 },
   // Bastion — slow armoured cube. Orbit A's beam and Coincidence Bursts cut through the armour.
-  { kind: 2, name: 'Bastion', shape: 'cube', hp: 12, speed: 0.32, speedJitter: 0.04, coreDamage: 2, score: 80, size: 0.62, spin: 0.55, mass: 2.6, armor: 0.5, weight: 2, boss: false, cage: false, edge: 0xf01830, hot: 0xff8a8a, bodyA: 0x2a0a5a, bodyB: 0x0c0326 },
+  { kind: 2, name: 'Bastion', shape: 'cube', hp: 12, speed: 0.32, speedJitter: 0.04, coreDamage: 2, score: 80, size: 0.62, spin: 0.55, mass: 2.6, armor: 0.5, weight: 2, boss: false, cage: false, stride: 0, hold: 0, aura: 0, edge: 0xf01830, hot: 0xff8a8a, bodyA: 0x2a0a5a, bodyB: 0x0c0326 },
   // Splitter — bursts into Mites when destroyed: a lime / emerald dodecahedron.
-  { kind: 3, name: 'Splitter', shape: 'dodeca', hp: 5, speed: 0.55, speedJitter: 0.06, coreDamage: 1, score: 30, size: 0.5, spin: 1.2, mass: 1.3, armor: 0, weight: 1, boss: false, cage: false, edge: 0x8dff4a, hot: 0xe2ffc0, bodyA: 0x064a2c, bodyB: 0x021c16 },
+  { kind: 3, name: 'Splitter', shape: 'dodeca', hp: 5, speed: 0.55, speedJitter: 0.06, coreDamage: 1, score: 30, size: 0.5, spin: 1.2, mass: 1.3, armor: 0, weight: 1, boss: false, cage: false, stride: 0, hold: 0, aura: 0, edge: 0x8dff4a, hot: 0xe2ffc0, bodyA: 0x064a2c, bodyB: 0x021c16 },
   // Mite — what a Splitter leaves behind.
-  { kind: 4, name: 'Mite', shape: 'dodeca', hp: 1, speed: 1.0, speedJitter: 0.1, coreDamage: 1, score: 5, size: 0.22, spin: 3.4, mass: 0.6, armor: 0, weight: 0, boss: false, cage: false, edge: 0x8dff4a, hot: 0xe2ffc0, bodyA: 0x064a2c, bodyB: 0x021c16 },
+  { kind: 4, name: 'Mite', shape: 'dodeca', hp: 1, speed: 1.0, speedJitter: 0.1, coreDamage: 1, score: 5, size: 0.22, spin: 3.4, mass: 0.6, armor: 0, weight: 0, boss: false, cage: false, stride: 0, hold: 0, aura: 0, edge: 0x8dff4a, hot: 0xe2ffc0, bodyA: 0x064a2c, bodyB: 0x021c16 },
   // Dissonance Core — Stage 1 boss: a caged icosahedron that calls Swarmers.
-  { kind: 5, name: 'Dissonance Core', shape: 'icosa', hp: 84, speed: 0.17, speedJitter: 0, coreDamage: 2, score: 600, size: 1.05, spin: 0.42, mass: 9, armor: 0, weight: 2, boss: true, cage: true, edge: 0xff2848, hot: 0xffd0c8, bodyA: 0x2a0630, bodyB: 0x0a0214 },
+  { kind: 5, name: 'Dissonance Core', shape: 'icosa', hp: 84, speed: 0.17, speedJitter: 0, coreDamage: 2, score: 600, size: 1.05, spin: 0.42, mass: 9, armor: 0, weight: 2, boss: true, cage: true, stride: 0, hold: 0, aura: 0, edge: 0xff2848, hot: 0xffd0c8, bodyA: 0x2a0630, bodyB: 0x0a0214 },
   // Twin Prism — Stage 2 boss: two armoured prisms closing from opposite sides, sending rows of Drifters in turn.
-  { kind: 6, name: 'Twin Prism', shape: 'prism', hp: 62, speed: 0.19, speedJitter: 0, coreDamage: 2, score: 500, size: 0.82, spin: 0.6, mass: 7, armor: 0.5, weight: 2, boss: true, cage: false, edge: 0xff2848, hot: 0xffd0c8, bodyA: 0x2a0a5a, bodyB: 0x0c0326 },
+  { kind: 6, name: 'Twin Prism', shape: 'prism', hp: 62, speed: 0.19, speedJitter: 0, coreDamage: 2, score: 500, size: 0.82, spin: 0.6, mass: 7, armor: 0.5, weight: 2, boss: true, cage: false, stride: 0, hold: 0, aura: 0, edge: 0xff2848, hot: 0xffd0c8, bodyA: 0x2a0a5a, bodyB: 0x0c0326 },
   // Poly-Overlord — the final boss: cycles through several attacks and armours up when half broken.
-  { kind: 7, name: 'Poly-Overlord', shape: 'icosa', hp: 230, speed: 0.15, speedJitter: 0, coreDamage: 3, score: 2000, size: 1.3, spin: 0.3, mass: 12, armor: 0, weight: 2, boss: true, cage: true, edge: 0xff2848, hot: 0xffe0d8, bodyA: 0x3a0420, bodyB: 0x0a0214 },
+  { kind: 7, name: 'Poly-Overlord', shape: 'icosa', hp: 230, speed: 0.15, speedJitter: 0, coreDamage: 3, score: 2000, size: 1.3, spin: 0.3, mass: 12, armor: 0, weight: 2, boss: true, cage: true, stride: 0, hold: 0, aura: 0, edge: 0xff2848, hot: 0xffe0d8, bodyA: 0x3a0420, bodyB: 0x0a0214 },
+  // Strider — a tall magenta-crimson needle that barely drifts, then steps sharply at the heart on every downbeat.
+  { kind: 8, name: 'Strider', shape: 'shard', hp: 4, speed: 0.2, speedJitter: 0.02, coreDamage: 1, score: 18, size: 0.42, spin: 1.1, mass: 1.1, armor: 0, weight: 1, boss: false, cage: false, stride: 5.0, hold: 0, aura: 0, edge: 0xff2060, hot: 0xffa8c0, bodyA: 0x3a0624, bodyB: 0x12040e },
+  // Siphon — a flat crimson-and-violet gem that stops short of the orbits and lends armour to everything near it.
+  { kind: 9, name: 'Siphon', shape: 'gem', hp: 8, speed: 0.62, speedJitter: 0.04, coreDamage: 1, score: 60, size: 0.5, spin: 1.0, mass: 1.6, armor: 0.25, weight: 1, boss: false, cage: false, stride: 0, hold: 12, aura: 2.6, edge: 0xff3048, hot: 0xd8b8ff, bodyA: 0x3a1070, bodyB: 0x10052a },
 ];
+
+/** The Siphon's lent armour, and where it stops to lend it (just outside orbit C). */
+export const SIPHON = {
+  holdMin: 5.8,
+  holdMax: 6.8,
+  /** Fraction of non-piercing damage an enemy inside the aura shrugs off. */
+  armor: 0.4,
+  /** The lent armour outlasts the aura by this long (so it does not flicker at the edge). */
+  lingerSec: 0.3,
+} as const;
 
 export const SPLITTER = {
   minMites: 2,
@@ -385,22 +461,92 @@ export const BOSS = {
   recoilKnock: 15,
   /** Summons begin once it is within this distance of the heart. */
   summonInsideRadius: 9.5,
-  /** Dissonance Core: a flight of Swarmers. */
-  summonEverySec: 5.2,
-  summonCount: 3,
-  /** Twin Prism: each sends a row of Drifters; the survivor of the pair speeds up. */
-  prismEverySec: 6.4,
+  /**
+   * Bosses act on the downbeat, counted in cycles of the song — never on a timer. One node
+   * crossing (Stage 1: one cycle) before each action the boss flashes and a low note warns.
+   */
+  /** Dissonance Core: a flight of Swarmers every this-many cycles. */
+  coreEveryCycles: 2,
+  summonCount: 4,
+  /** Twin Prism: each sends a row of Drifters every two cycles, in turn; the survivor of the pair sends one every cycle. */
+  prismEveryCycles: 2,
+  prismLoneCycles: 1,
   prismRow: 4,
-  prismLoneFactor: 0.6,
-  /** Poly-Overlord: one pattern per interval (swarm → sidestep → splitters → charge), quicker once armoured. */
-  overlordEverySec: 4.4,
+  /** Poly-Overlord: one pattern per interval (swarm → sidestep → splitters → charge), every cycle once armoured. */
+  overlordEveryCycles: 2,
+  overlordPhase2Cycles: 1,
   overlordPhase2At: 0.5,
   overlordPhase2Armor: 0.5,
-  overlordPhase2Factor: 0.75,
+  /** Swarmers of its first pattern (before / after it armours up) and Splitters of its third. */
+  overlordSwarm: [5, 5],
+  overlordSplitters: 2,
   overlordSidestep: 2.3,
   overlordCharge: 6,
+  overlordChargeSec: 1.3,
+  /**
+   * Counter: a SUPER JUST whose wave reaches a boss while it charges, or while it is this close
+   * to striking the heart, breaks the attack — it is thrown back, slowed and hurt.
+   */
+  parryRange: 0.6,
+  parryKnock: 17,
+  parryStunSec: 1.5,
+  parryDamage: 10,
   /** Killing a stage boss lets the player take this many of the three offered cards. */
   rewardPicks: 2,
+} as const;
+
+/** After the last stage: the run goes on for as long as the heart holds. */
+export const ENCORE = {
+  /**
+   * Bosses return in turn every five waves. Their HP follows the wave's own curve from the
+   * last stage on, times this per boss — which makes each about as long a fight as the
+   * Poly-Overlord was (Twin Prism's is per twin).
+   */
+  bossScale: [2.7, 2.2, 1],
+} as const;
+
+/**
+ * The song. Every pitch is a semitone count above D4. The three orbits play a small phrase
+ * through the chord of the moment: beat 0 always lands on the chord's `home` note for that
+ * orbit (root / upper anchor / top), the other beats walk its tones by the orbit's motif —
+ * so one more beat on an orbit is one more note in its phrase.
+ *
+ * Upper tones are all inside D major pentatonic (D E F# A B), the scale every manual-action
+ * sound uses; only the bass roots leave it (G), and they stay inside D major.
+ */
+export const MUSIC = {
+  rootHz: 293.66,
+  chords: {
+    D: { root: 0, home: [0, 7, 16], tones: [0, 4, 7, 2, 9] },
+    G: { root: -7, home: [-7, 9, 16], tones: [9, 0, 4, 7] },
+    Bm: { root: -3, home: [-3, 7, 12], tones: [9, 0, 4, 7, 2] },
+    A: { root: -5, home: [-5, 9, 14], tones: [7, 9, 2, 4] },
+    Em: { root: -10, home: [-10, 9, 14], tones: [2, 7, 9, 0] },
+  },
+  /** Four cycles, round and round, by stage: an open major loop, then one that starts in the minor, then one that never quite comes home. */
+  progressions: [
+    ['D', 'G', 'Bm', 'A'],
+    ['Bm', 'G', 'D', 'A'],
+    ['Bm', 'G', 'Em', 'A'],
+  ],
+  /** Lowest and highest semitone each orbit may play. */
+  registers: [
+    [-8, 7],
+    [4, 17],
+    [12, 26],
+  ],
+  /** Steps through the orbit's tones on beats 1, 2, 3 … (beat 0 is always `home`). */
+  motifs: [
+    [2, 1, 3, 1, 2, 4, 1, 3],
+    [1, 3, 2, 4, 1, 2, 3, 5],
+    [2, 4, 1, 3, 2, 5, 3, 1],
+  ],
+  /** A low octave under orbit A's downbeat, by stage (Stage 1 has none), and a pedal D under a boss. */
+  subGain: [0, 0.07, 0.11],
+  bossPedalGain: 0.1,
+  /** Pulse multiplier (0..1 of its range) from which the fine ticks, and then the octave sparkle, join the beats. */
+  tickFrom: 0.5,
+  sparkleFrom: 1,
 } as const;
 
 export const MAX_ENEMIES = 180;

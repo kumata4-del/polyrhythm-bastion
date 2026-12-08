@@ -1,4 +1,4 @@
-import { BOSS, ENEMY_SPECS, KIND, SECTORS, STAGES, TWO_PI, type EnemyKind } from '../config';
+import { BOSS, ENCORE, ENEMY_SPECS, KIND, SECTORS, STAGES, TWO_PI, type EnemyKind } from '../config';
 
 export interface SpawnEntry {
   /** Seconds after the wave begins. */
@@ -32,14 +32,18 @@ export interface WavePlan {
   duration: number;
   /** The boss that closes this wave, or null. */
   boss: EnemyKind | null;
+  /** Multiplies the boss's own HP (1 through the three stages; an Encore boss comes back tougher). */
+  bossHpMult: number;
+  /** Past the last stage: the run goes on. */
+  encore: boolean;
   /** Name of the enemy kind this wave introduces, if any. */
   intro: string | null;
 }
 
-type PackKind = 'drifter' | 'swarm' | 'splitter' | 'bastion';
+type PackKind = 'drifter' | 'swarm' | 'splitter' | 'bastion' | 'strider' | 'siphon';
 
 /** First wave each kind may appear in. */
-export const INTRO_WAVE = { swarm: 1, splitter: 2, bastion: 3 } as const;
+export const INTRO_WAVE = { swarm: 1, splitter: 2, bastion: 3, strider: 6, siphon: 7 } as const;
 
 export function stageOf(wave: number): number {
   return Math.min(STAGES.count, Math.max(1, Math.ceil(wave / STAGES.wavesPerStage)));
@@ -50,6 +54,39 @@ export function waveInStage(wave: number): number {
 }
 
 export const LAST_WAVE = STAGES.count * STAGES.wavesPerStage;
+
+/** Waves past the last stage are the Encore: the same roster, the bosses in turn, no end. */
+export function isEncore(wave: number): boolean {
+  return wave > LAST_WAVE;
+}
+
+/** The boss that closes a wave (every fifth), or null. Past the last stage the three return in turn. */
+export function bossOf(wave: number): EnemyKind | null {
+  if (waveInStage(wave) !== BOSS.everyWaves) return null;
+  const turn = Math.floor((Math.max(1, wave) - 1) / STAGES.wavesPerStage) % STAGES.bosses.length;
+  return STAGES.bosses[turn];
+}
+
+/**
+ * Enemy HP factor of a wave. Slightly super-linear inside a run (one upgrade per wave must
+ * not be enough on its own), stepped up by each stage; the Encore simply keeps climbing the
+ * same curve.
+ */
+export function hpMultAt(wave: number): number {
+  const i = Math.max(1, wave) - 1;
+  return (1 + 0.24 * i + 0.02 * i * i) * STAGES.hpFactor[stageOf(wave) - 1];
+}
+
+export function speedMultAt(wave: number): number {
+  return Math.min(1.45, 1 + 0.03 * (Math.max(1, wave) - 1)) * STAGES.speedFactor[stageOf(wave) - 1];
+}
+
+/** HP factor of a wave's boss: its own fixed HP through the three stages, scaled with the wave in the Encore. */
+export function bossHpMultAt(wave: number): number {
+  const boss = bossOf(wave);
+  if (boss === null || !isEncore(wave)) return 1;
+  return (hpMultAt(wave) / hpMultAt(LAST_WAVE)) * ENCORE.bossScale[STAGES.bosses.indexOf(boss as (typeof STAGES.bosses)[number])];
+}
 
 function angularGap(a: number, b: number): number {
   const d = Math.abs(a - b) % TWO_PI;
@@ -92,13 +129,14 @@ function pickDirection(avoid: readonly number[], minGap: number, rand: () => num
  * player has time to make.
  *
  * The roster opens up wave by wave: Drifters and a few Swarmers first,
- * Splitters from wave 2, Bastions from wave 3. Every fifth wave ends a stage
- * with its boss.
+ * Splitters from wave 2, Bastions from wave 3, Striders from wave 6, Siphons
+ * from wave 7. Every fifth wave ends a stage with its boss; past the last stage
+ * (the Encore) the three bosses return in turn, tougher each time.
  */
 export function buildWave(index: number, rand: () => number = Math.random): WavePlan {
   const stage = stageOf(index);
   const inStage = waveInStage(index);
-  const boss: EnemyKind | null = inStage === BOSS.everyWaves ? STAGES.bosses[stage - 1] : null;
+  const boss = bossOf(index);
 
   const basePacks = Math.min(15, 4 + Math.round(index * 0.8));
   const packCount = boss !== null ? Math.max(4, Math.round(basePacks * 0.6)) : basePacks;
@@ -118,6 +156,10 @@ export function buildWave(index: number, rand: () => number = Math.random): Wave
       ['splitter', 1.3],
     ];
     if (index >= INTRO_WAVE.bastion) weights.push(['bastion', Math.min(1.2, 0.45 + 0.08 * (index - INTRO_WAVE.bastion))]);
+    if (index === INTRO_WAVE.strider) packs.push('strider', 'strider');
+    if (index === INTRO_WAVE.siphon) packs.push('siphon');
+    if (index >= INTRO_WAVE.strider) weights.push(['strider', 1.1]);
+    if (index >= INTRO_WAVE.siphon) weights.push(['siphon', 0.6]);
     while (packs.length < packCount) packs.push(pickWeighted(weights, rand));
   }
   while (packs.length < packCount) packs.push('drifter');
@@ -163,6 +205,7 @@ export function buildWave(index: number, rand: () => number = Math.random): Wave
     }
 
     const t0 = t;
+    const firstSpawn = spawns.length;
     for (let p = 0; p < size; p++) {
       const pack = packs[cursor + p];
       const lane = dirs[Math.floor(rand() * dirs.length)] + (rand() - 0.5) * SECTORS.halfWidth * 0.5;
@@ -189,10 +232,26 @@ export function buildWave(index: number, rand: () => number = Math.random): Wave
           spawns.push({ t, kind: KIND.bastion, theta: lane + (rand() - 0.5) * 0.16, depth: 0 });
           column(t + 0.5, lane, KIND.drifter, 2, spread * 0.8);
           break;
+        case 'strider': {
+          // A rank abreast: they step together on the downbeat.
+          const count = 3 + Math.floor(rand() * 2);
+          for (let i = 0; i < count; i++) {
+            spawns.push({ t, kind: KIND.strider, theta: lane + (i - (count - 1) / 2) * 0.1, depth: 0 });
+          }
+          break;
+        }
+        case 'siphon':
+          // Its escort goes in first; the Siphon follows and stops behind them.
+          column(t, lane, KIND.drifter, 3, spread * 0.8);
+          spawns.push({ t: t + 0.5, kind: KIND.siphon, theta: lane + (rand() - 0.5) * 0.12, depth: 0.5 });
+          break;
       }
       if (p < size - 1) t += packGap * (0.8 + rand() * 0.4);
     }
-    sectors.push({ t0, t1: t + 0.6, dirs });
+    // The sector stays lit until the last enemy of its last pack is in (a column trails in behind its leader).
+    let t1 = t + 0.6;
+    for (let i = firstSpawn; i < spawns.length; i++) t1 = Math.max(t1, spawns[i].t + 0.2);
+    sectors.push({ t0, t1, dirs });
     previous = dirs;
     cursor += size;
     // Room for the warning before the attack moves on.
@@ -212,16 +271,21 @@ export function buildWave(index: number, rand: () => number = Math.random): Wave
     waveInStage: inStage,
     sectors,
     spawns,
-    // Slightly super-linear: one upgrade per wave must not be enough on its own. Each stage steps it up again.
-    hpMult: (1 + 0.24 * (index - 1) + 0.02 * (index - 1) * (index - 1)) * STAGES.hpFactor[stage - 1],
-    speedMult: Math.min(1.45, 1 + 0.03 * (index - 1)) * STAGES.speedFactor[stage - 1],
+    hpMult: hpMultAt(index),
+    speedMult: speedMultAt(index),
     duration: spawns.length > 0 ? spawns[spawns.length - 1].t : 0,
     boss,
+    bossHpMult: bossHpMultAt(index),
+    encore: isEncore(index),
     intro:
       index === INTRO_WAVE.splitter
         ? ENEMY_SPECS[KIND.splitter].name
         : index === INTRO_WAVE.bastion
           ? ENEMY_SPECS[KIND.bastion].name
-          : null,
+          : index === INTRO_WAVE.strider
+            ? ENEMY_SPECS[KIND.strider].name
+            : index === INTRO_WAVE.siphon
+              ? ENEMY_SPECS[KIND.siphon].name
+              : null,
   };
 }
