@@ -10,7 +10,7 @@ export interface SpawnEntry {
   depth: number;
 }
 
-/** A stretch of the wave during which the noise pours in from one or two sectors of the rim. */
+/** A stretch of the wave during which the noise pours in from one to three sectors of the rim. */
 export interface SectorPhase {
   /** First and last spawn of the phase (seconds after the wave begins). */
   t0: number;
@@ -40,10 +40,26 @@ export interface WavePlan {
   intro: string | null;
 }
 
-type PackKind = 'drifter' | 'swarm' | 'splitter' | 'bastion' | 'strider' | 'siphon';
+type PackKind = 'drifter' | 'swarm' | 'splitter' | 'bastion' | 'strider' | 'siphon' | 'spire' | 'jammer';
 
-/** First wave each kind may appear in. */
-export const INTRO_WAVE = { swarm: 1, splitter: 2, bastion: 3, strider: 6, siphon: 7 } as const;
+/** First wave each kind may appear in. The Spire shows itself once in Stage 1 and joins the roster from Stage 2. */
+export const INTRO_WAVE = { swarm: 1, splitter: 2, bastion: 3, spire: 4, strider: 6, siphon: 7, jammer: 8 } as const;
+
+/** The kind a wave introduces, by wave number. */
+const INTRO_KIND: Readonly<Record<number, EnemyKind>> = {
+  [INTRO_WAVE.splitter]: KIND.splitter,
+  [INTRO_WAVE.bastion]: KIND.bastion,
+  [INTRO_WAVE.spire]: KIND.spire,
+  [INTRO_WAVE.strider]: KIND.strider,
+  [INTRO_WAVE.siphon]: KIND.siphon,
+  [INTRO_WAVE.jammer]: KIND.jammer,
+};
+
+/** How long the rim warns before a sector opens: shorter stage by stage (the Encore keeps the last stage's). */
+export function telegraphSecAt(stage: number): number {
+  const T = SECTORS.telegraphByStage;
+  return T[Math.min(T.length, Math.max(1, Math.round(stage))) - 1];
+}
 
 export function stageOf(wave: number): number {
   return Math.min(STAGES.count, Math.max(1, Math.ceil(wave / STAGES.wavesPerStage)));
@@ -123,14 +139,15 @@ function pickDirection(avoid: readonly number[], minGap: number, rand: () => num
 
 /**
  * Procedural wave. The noise never surrounds the arena evenly: it pours in
- * from one or two sectors of the rim, pack after pack, and then the attack
- * moves somewhere else. Each move is announced (see SECTORS.telegraphSec), so
+ * from one to three sectors of the rim, pack after pack, and then the attack
+ * moves somewhere else. Each move is announced (see `telegraphSecAt`), so
  * turning the orbits to meet it and backing the heart away is a decision the
  * player has time to make.
  *
  * The roster opens up wave by wave: Drifters and a few Swarmers first,
- * Splitters from wave 2, Bastions from wave 3, Striders from wave 6, Siphons
- * from wave 7. Every fifth wave ends a stage with its boss; past the last stage
+ * Splitters from wave 2, Bastions from wave 3, one Spire in wave 4 (and Spires
+ * in the roster from Stage 2), Striders from wave 6, Siphons from wave 7,
+ * Jammers from wave 8. Every fifth wave ends a stage with its boss; past the last stage
  * (the Encore) the three bosses return in turn, tougher each time.
  */
 export function buildWave(index: number, rand: () => number = Math.random): WavePlan {
@@ -150,6 +167,7 @@ export function buildWave(index: number, rand: () => number = Math.random): Wave
   } else {
     if (index === INTRO_WAVE.splitter) packs.push('splitter', 'splitter');
     if (index === INTRO_WAVE.bastion) packs.push('bastion');
+    if (index === INTRO_WAVE.spire) packs.push('spire');
     const weights: (readonly [PackKind, number])[] = [
       ['drifter', 3],
       ['swarm', 1.5 + Math.min(1.2, index * 0.1)],
@@ -158,8 +176,12 @@ export function buildWave(index: number, rand: () => number = Math.random): Wave
     if (index >= INTRO_WAVE.bastion) weights.push(['bastion', Math.min(1.2, 0.45 + 0.08 * (index - INTRO_WAVE.bastion))]);
     if (index === INTRO_WAVE.strider) packs.push('strider', 'strider');
     if (index === INTRO_WAVE.siphon) packs.push('siphon');
+    if (index === INTRO_WAVE.jammer) packs.push('jammer');
     if (index >= INTRO_WAVE.strider) weights.push(['strider', 1.1]);
     if (index >= INTRO_WAVE.siphon) weights.push(['siphon', 0.6]);
+    // Spires join the roster with Stage 2 (Stage 1 only ever shows the one of wave 4).
+    if (stage >= 2) weights.push(['spire', 0.7]);
+    if (index >= INTRO_WAVE.jammer) weights.push(['jammer', 0.55]);
     while (packs.length < packCount) packs.push(pickWeighted(weights, rand));
   }
   while (packs.length < packCount) packs.push('drifter');
@@ -185,23 +207,49 @@ export function buildWave(index: number, rand: () => number = Math.random): Wave
 
   // Later stages open two sectors at once more often: a pincer the orbits cannot face all of.
   const pincerChance = stage === 1 ? (inStage >= 4 ? 0.25 : 0) : stage === 2 ? 0.5 : 0.7;
+  // Late in Stage 2 and after: sometimes three at once, and sometimes a sweep that walks round the rim.
+  const triangleChance = index >= SECTORS.triangleFromWave ? SECTORS.triangleChance[stage - 1] : 0;
+  const sweepChance = index >= SECTORS.sweepFromWave ? SECTORS.sweepChance[stage - 1] : 0;
+  const telegraph = telegraphSecAt(stage);
   const spread = SECTORS.halfWidth * 1.5;
   const sectors: SectorPhase[] = [];
   let previous: number[] = [];
   let cursor = 0;
-  let t = SECTORS.telegraphSec + 0.3;
+  let sweepLeft = 0;
+  let sweepSign = 1;
+  let t = telegraph + 0.3;
   while (cursor < packs.length) {
     const [lo, hi] = SECTORS.packsPerPhase;
-    const size = Math.min(packs.length - cursor, lo + Math.floor(rand() * (hi - lo + 1)));
+    let size = Math.min(packs.length - cursor, lo + Math.floor(rand() * (hi - lo + 1)));
     let dirs: number[];
     if (boss === KIND.prism && sectors.length === 0) {
       // The twins close from opposite sides and their escort comes with them.
       const a = rand() * TWO_PI;
       dirs = [a, a + Math.PI];
     } else {
-      const first = pickDirection(previous, SECTORS.minShift, rand);
-      dirs = [first];
-      if (rand() < pincerChance) dirs.push(pickDirection([...previous, first], 1.7, rand));
+      if (sweepLeft === 0 && sectors.length > 0 && rand() < sweepChance) {
+        // A sweep begins: a run of short phases, each one sector further round the rim.
+        const [slo, shi] = SECTORS.sweepPhases;
+        sweepLeft = slo + Math.floor(rand() * (shi - slo + 1));
+        sweepSign = rand() < 0.5 ? -1 : 1;
+      }
+      if (sweepLeft > 0) {
+        sweepLeft--;
+        const [plo, phi] = SECTORS.sweepPacks;
+        size = Math.min(packs.length - cursor, plo + Math.floor(rand() * (phi - plo + 1)));
+        dirs = [(previous[0] ?? rand() * TWO_PI) + sweepSign * SECTORS.sweepStep];
+      } else {
+        const first = pickDirection(previous, SECTORS.minShift, rand);
+        if (rand() < triangleChance) {
+          // Three sides at once, a third of the rim apart (give or take), so no turn of the orbits faces them all.
+          const third = TWO_PI / 3;
+          const slack = third - SECTORS.triangleMinGap;
+          dirs = [first, first + third + (rand() - 0.5) * slack * 0.6, first - third + (rand() - 0.5) * slack * 0.6];
+        } else {
+          dirs = [first];
+          if (rand() < pincerChance) dirs.push(pickDirection([...previous, first], 1.7, rand));
+        }
+      }
     }
 
     const t0 = t;
@@ -245,6 +293,15 @@ export function buildWave(index: number, rand: () => number = Math.random): Wave
           column(t, lane, KIND.drifter, 3, spread * 0.8);
           spawns.push({ t: t + 0.5, kind: KIND.siphon, theta: lane + (rand() - 0.5) * 0.12, depth: 0.5 });
           break;
+        case 'spire':
+          // It comes alone and stops near the rim: something to turn an orbit onto.
+          spawns.push({ t, kind: KIND.spire, theta: lane + (rand() - 0.5) * 0.2, depth: 0 });
+          break;
+        case 'jammer':
+          // Its escort goes in first; the Jammer stops behind them and mutes the nodes facing it.
+          column(t, lane, KIND.drifter, 2, spread * 0.8);
+          spawns.push({ t: t + 0.4, kind: KIND.jammer, theta: lane + (rand() - 0.5) * 0.12, depth: 0.4 });
+          break;
       }
       if (p < size - 1) t += packGap * (0.8 + rand() * 0.4);
     }
@@ -255,7 +312,7 @@ export function buildWave(index: number, rand: () => number = Math.random): Wave
     previous = dirs;
     cursor += size;
     // Room for the warning before the attack moves on.
-    t += Math.max(packGap, SECTORS.telegraphSec + 0.5);
+    t += Math.max(packGap, telegraph + 0.5);
   }
 
   if (boss !== null) {
@@ -277,15 +334,6 @@ export function buildWave(index: number, rand: () => number = Math.random): Wave
     boss,
     bossHpMult: bossHpMultAt(index),
     encore: isEncore(index),
-    intro:
-      index === INTRO_WAVE.splitter
-        ? ENEMY_SPECS[KIND.splitter].name
-        : index === INTRO_WAVE.bastion
-          ? ENEMY_SPECS[KIND.bastion].name
-          : index === INTRO_WAVE.strider
-            ? ENEMY_SPECS[KIND.strider].name
-            : index === INTRO_WAVE.siphon
-              ? ENEMY_SPECS[KIND.siphon].name
-              : null,
+    intro: INTRO_KIND[index] !== undefined ? ENEMY_SPECS[INTRO_KIND[index]].name : null,
   };
 }

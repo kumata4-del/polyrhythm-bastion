@@ -61,6 +61,12 @@ export const PRESETS = [
   { name: 'Dense', beats: [4, 5, 6] },
 ] as const;
 
+/**
+ * The choice after the presets, open once the game has been cleared: Free. Every orbit's beats
+ * are set by hand and orbits B and C can be left silent (sim/rules.ts `freeVoices`).
+ */
+export const FREE_PRESET = PRESETS.length;
+
 export const BALANCE = {
   cycleSec: 3.2,
   coreMaxHp: 10,
@@ -319,8 +325,15 @@ export const ARENA = {
   /** Radius of the boundary ring. */
   radius: 10.4,
   /** How far the heart may travel from the centre (the outer orbit stays inside the ring). */
-  moveRadius: 3.2,
-  moveSpeed: 4.6,
+  moveRadius: 3.8,
+  /** Faster than anything that chases it, but not by much: getting clear of a zone or a pincer in time is what the beat step is for. */
+  moveSpeed: 3.0,
+  /**
+   * A kind that holds its distance (Spire, Siphon, Jammer) only stops once it is this far inside the
+   * boundary ring. The heart can stand close to the rim: without this, one that spawns already within
+   * its holding distance would stop outside the arena, where no orb or pulse reaches it.
+   */
+  holdInset: 0.9,
   /** How quickly the heart reaches travel speed and stops (1/s). */
   moveResponse: 9,
   /**
@@ -334,30 +347,48 @@ export const ARENA = {
   cameraRate: 2.4,
 } as const;
 
-/** Where the noise comes from: one or two sectors of the rim at a time, announced before they open. */
+/** Where the noise comes from: one to three sectors of the rim at a time, announced before they open. */
 export const SECTORS = {
   /** Half-width (rad) of a sector on the rim. */
   halfWidth: 0.34,
-  /** The warning arc lights this long before the first enemy of a new sector appears. */
-  telegraphSec: 1.5,
+  /** The warning arc lights this long before the first enemy of a new sector appears, by stage (see `telegraphSecAt`). */
+  telegraphByStage: [1.5, 1.3, 1.1],
   /** A new sector is at least this far (rad) from the ones it replaces. */
   minShift: 1.2,
   /** Packs sent from a sector before the attack moves on. */
   packsPerPhase: [3, 5],
-  maxArcs: 4,
+  /** Sectors open at once, and the arcs the rim can show: two consecutive phases of that many. */
+  maxDirsPerPhase: 3,
+  maxArcs: 6,
+  /**
+   * Triangle pincer: three sectors at once, at least `triangleMinGap` apart, from this wave on —
+   * by stage, the chance that a phase is one (the Encore counts as the last stage).
+   */
+  triangleFromWave: 9,
+  triangleChance: [0, 0.2, 0.35],
+  triangleMinGap: 1.4,
+  /**
+   * Sweep: a run of short single-sector phases that walks round the rim, `sweepStep` rad at a
+   * time, each announced like any other. From this wave on; by stage, the chance a phase starts one.
+   */
+  sweepFromWave: 9,
+  sweepChance: [0, 0.22, 0.28],
+  sweepStep: 0.75,
+  sweepPhases: [3, 4],
+  sweepPacks: [1, 2],
 } as const;
 
 /**
  * 0 Drifter / 1 Swarmer / 2 Bastion / 3 Splitter / 4 Mite (a Splitter fragment) /
  * 5 Dissonance Core / 6 Twin Prism / 7 Poly-Overlord (the three stage bosses) /
- * 8 Strider / 9 Siphon (from Stage 2).
+ * 8 Strider / 9 Siphon (from Stage 2) / 10 Spire (shoots from the rim) / 11 Jammer (mutes beat nodes).
  */
-export type EnemyKind = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
+export type EnemyKind = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11;
 
-export const KIND = { drifter: 0, swarmer: 1, bastion: 2, splitter: 3, mite: 4, boss: 5, prism: 6, overlord: 7, strider: 8, siphon: 9 } as const;
+export const KIND = { drifter: 0, swarmer: 1, bastion: 2, splitter: 3, mite: 4, boss: 5, prism: 6, overlord: 7, strider: 8, siphon: 9, spire: 10, jammer: 11 } as const;
 
-/** `shard` is a tall thin octahedron (a needle), `gem` a wide flat one. */
-export type EnemyShape = 'octa' | 'tetra' | 'cube' | 'dodeca' | 'icosa' | 'prism' | 'shard' | 'gem';
+/** `shard` is a tall thin octahedron (a needle), `gem` a wide flat one, `spire` a four-sided tower, `hourglass` two cones tip to tip. */
+export type EnemyShape = 'octa' | 'tetra' | 'cube' | 'dodeca' | 'icosa' | 'prism' | 'shard' | 'gem' | 'spire' | 'hourglass';
 
 export interface EnemySpec {
   kind: EnemyKind;
@@ -383,8 +414,14 @@ export interface EnemySpec {
   cage: boolean;
   /** Steps toward the heart on every downbeat with this much thrust (0 = it does not). Slowed, it steps shorter. */
   stride: number;
-  /** Stops at its holding distance (SIPHON.holdMin…holdMax) for this many seconds before it comes on (0 = never stops). */
+  /** Stops at its holding distance (holdMin…holdMax from the heart) for this many seconds before it comes on (0 = never stops). */
   hold: number;
+  holdMin: number;
+  holdMax: number;
+  /** Fires a noise bolt at the heart on the downbeat, every this-many cycles, once it is in place (0 = never). */
+  shoot: number;
+  /** Mutes the beat node nearest its direction on every orbit while it is within JAMMER.range (0 = it does not). */
+  jam: number;
   /** While it lives, enemies within this radius of it wear SIPHON.armor (0 = none). */
   aura: number;
   /** Wire edge, hot edge and the two body tones (facing / grazing), all linear RGB hex. */
@@ -396,31 +433,33 @@ export interface EnemySpec {
 
 export const ENEMY_SPECS: readonly EnemySpec[] = [
   // Drifter — the standard noise: a red octahedron.
-  { kind: 0, name: 'Drifter', shape: 'octa', hp: 3, speed: 0.76, speedJitter: 0.08, coreDamage: 1, score: 10, size: 0.42, spin: 2.0, mass: 1, armor: 0, weight: 1, boss: false, cage: false, stride: 0, hold: 0, aura: 0, edge: 0xff3048, hot: 0xff9a8a, bodyA: 0x4d091c, bodyB: 0x1c051a },
+  { kind: 0, name: 'Drifter', shape: 'octa', hp: 3, speed: 0.76, speedJitter: 0.08, coreDamage: 1, score: 10, size: 0.42, spin: 2.0, mass: 1, armor: 0, weight: 1, boss: false, cage: false, stride: 0, hold: 0, aura: 0, holdMin: 0, holdMax: 0, shoot: 0, jam: 0, edge: 0xff3048, hot: 0xff9a8a, bodyA: 0x4d091c, bodyB: 0x1c051a },
   // Swarmer — small, fast, fragile, flies in formation: a sharp yellow-orange tetrahedron.
-  { kind: 1, name: 'Swarmer', shape: 'tetra', hp: 1, speed: 1.26, speedJitter: 0.02, coreDamage: 1, score: 6, size: 0.3, spin: 4.2, mass: 0.7, armor: 0, weight: 0, boss: false, cage: false, stride: 0, hold: 0, aura: 0, edge: 0xffc818, hot: 0xfff3a8, bodyA: 0x5a2c00, bodyB: 0x261000 },
+  { kind: 1, name: 'Swarmer', shape: 'tetra', hp: 1, speed: 1.26, speedJitter: 0.02, coreDamage: 1, score: 6, size: 0.3, spin: 4.2, mass: 0.7, armor: 0, weight: 0, boss: false, cage: false, stride: 0, hold: 0, aura: 0, holdMin: 0, holdMax: 0, shoot: 0, jam: 0, edge: 0xffc818, hot: 0xfff3a8, bodyA: 0x5a2c00, bodyB: 0x261000 },
   // Bastion — slow armoured cube. Orbit A's beam and Coincidence Bursts cut through the armour.
-  { kind: 2, name: 'Bastion', shape: 'cube', hp: 12, speed: 0.32, speedJitter: 0.04, coreDamage: 2, score: 80, size: 0.62, spin: 0.55, mass: 2.6, armor: 0.5, weight: 2, boss: false, cage: false, stride: 0, hold: 0, aura: 0, edge: 0xf01830, hot: 0xff8a8a, bodyA: 0x2a0a5a, bodyB: 0x0c0326 },
+  { kind: 2, name: 'Bastion', shape: 'cube', hp: 12, speed: 0.32, speedJitter: 0.04, coreDamage: 2, score: 80, size: 0.62, spin: 0.55, mass: 2.6, armor: 0.5, weight: 2, boss: false, cage: false, stride: 0, hold: 0, aura: 0, holdMin: 0, holdMax: 0, shoot: 0, jam: 0, edge: 0xf01830, hot: 0xff8a8a, bodyA: 0x2a0a5a, bodyB: 0x0c0326 },
   // Splitter — bursts into Mites when destroyed: a lime / emerald dodecahedron.
-  { kind: 3, name: 'Splitter', shape: 'dodeca', hp: 5, speed: 0.55, speedJitter: 0.06, coreDamage: 1, score: 30, size: 0.5, spin: 1.2, mass: 1.3, armor: 0, weight: 1, boss: false, cage: false, stride: 0, hold: 0, aura: 0, edge: 0x8dff4a, hot: 0xe2ffc0, bodyA: 0x064a2c, bodyB: 0x021c16 },
+  { kind: 3, name: 'Splitter', shape: 'dodeca', hp: 5, speed: 0.55, speedJitter: 0.06, coreDamage: 1, score: 30, size: 0.5, spin: 1.2, mass: 1.3, armor: 0, weight: 1, boss: false, cage: false, stride: 0, hold: 0, aura: 0, holdMin: 0, holdMax: 0, shoot: 0, jam: 0, edge: 0x8dff4a, hot: 0xe2ffc0, bodyA: 0x064a2c, bodyB: 0x021c16 },
   // Mite — what a Splitter leaves behind.
-  { kind: 4, name: 'Mite', shape: 'dodeca', hp: 1, speed: 1.0, speedJitter: 0.1, coreDamage: 1, score: 5, size: 0.22, spin: 3.4, mass: 0.6, armor: 0, weight: 0, boss: false, cage: false, stride: 0, hold: 0, aura: 0, edge: 0x8dff4a, hot: 0xe2ffc0, bodyA: 0x064a2c, bodyB: 0x021c16 },
+  { kind: 4, name: 'Mite', shape: 'dodeca', hp: 1, speed: 1.0, speedJitter: 0.1, coreDamage: 1, score: 5, size: 0.22, spin: 3.4, mass: 0.6, armor: 0, weight: 0, boss: false, cage: false, stride: 0, hold: 0, aura: 0, holdMin: 0, holdMax: 0, shoot: 0, jam: 0, edge: 0x8dff4a, hot: 0xe2ffc0, bodyA: 0x064a2c, bodyB: 0x021c16 },
   // Dissonance Core — Stage 1 boss: a caged icosahedron that calls Swarmers.
-  { kind: 5, name: 'Dissonance Core', shape: 'icosa', hp: 84, speed: 0.17, speedJitter: 0, coreDamage: 2, score: 600, size: 1.05, spin: 0.42, mass: 9, armor: 0, weight: 2, boss: true, cage: true, stride: 0, hold: 0, aura: 0, edge: 0xff2848, hot: 0xffd0c8, bodyA: 0x2a0630, bodyB: 0x0a0214 },
+  { kind: 5, name: 'Dissonance Core', shape: 'icosa', hp: 84, speed: 0.17, speedJitter: 0, coreDamage: 2, score: 600, size: 1.05, spin: 0.42, mass: 9, armor: 0, weight: 2, boss: true, cage: true, stride: 0, hold: 0, aura: 0, holdMin: 0, holdMax: 0, shoot: 0, jam: 0, edge: 0xff2848, hot: 0xffd0c8, bodyA: 0x2a0630, bodyB: 0x0a0214 },
   // Twin Prism — Stage 2 boss: two armoured prisms closing from opposite sides, sending rows of Drifters in turn.
-  { kind: 6, name: 'Twin Prism', shape: 'prism', hp: 62, speed: 0.19, speedJitter: 0, coreDamage: 2, score: 500, size: 0.82, spin: 0.6, mass: 7, armor: 0.5, weight: 2, boss: true, cage: false, stride: 0, hold: 0, aura: 0, edge: 0xff2848, hot: 0xffd0c8, bodyA: 0x2a0a5a, bodyB: 0x0c0326 },
+  { kind: 6, name: 'Twin Prism', shape: 'prism', hp: 62, speed: 0.19, speedJitter: 0, coreDamage: 2, score: 500, size: 0.82, spin: 0.6, mass: 7, armor: 0.5, weight: 2, boss: true, cage: false, stride: 0, hold: 0, aura: 0, holdMin: 0, holdMax: 0, shoot: 0, jam: 0, edge: 0xff2848, hot: 0xffd0c8, bodyA: 0x2a0a5a, bodyB: 0x0c0326 },
   // Poly-Overlord — the final boss: cycles through several attacks and armours up when half broken.
-  { kind: 7, name: 'Poly-Overlord', shape: 'icosa', hp: 230, speed: 0.15, speedJitter: 0, coreDamage: 3, score: 2000, size: 1.3, spin: 0.3, mass: 12, armor: 0, weight: 2, boss: true, cage: true, stride: 0, hold: 0, aura: 0, edge: 0xff2848, hot: 0xffe0d8, bodyA: 0x3a0420, bodyB: 0x0a0214 },
+  { kind: 7, name: 'Poly-Overlord', shape: 'icosa', hp: 230, speed: 0.15, speedJitter: 0, coreDamage: 3, score: 2000, size: 1.3, spin: 0.3, mass: 12, armor: 0, weight: 2, boss: true, cage: true, stride: 0, hold: 0, aura: 0, holdMin: 0, holdMax: 0, shoot: 0, jam: 0, edge: 0xff2848, hot: 0xffe0d8, bodyA: 0x3a0420, bodyB: 0x0a0214 },
   // Strider — a tall magenta-crimson needle that barely drifts, then steps sharply at the heart on every downbeat.
-  { kind: 8, name: 'Strider', shape: 'shard', hp: 4, speed: 0.2, speedJitter: 0.02, coreDamage: 1, score: 18, size: 0.42, spin: 1.1, mass: 1.1, armor: 0, weight: 1, boss: false, cage: false, stride: 5.0, hold: 0, aura: 0, edge: 0xff2060, hot: 0xffa8c0, bodyA: 0x3a0624, bodyB: 0x12040e },
+  { kind: 8, name: 'Strider', shape: 'shard', hp: 4, speed: 0.2, speedJitter: 0.02, coreDamage: 1, score: 18, size: 0.42, spin: 1.1, mass: 1.1, armor: 0, weight: 1, boss: false, cage: false, stride: 5.0, hold: 0, aura: 0, holdMin: 0, holdMax: 0, shoot: 0, jam: 0, edge: 0xff2060, hot: 0xffa8c0, bodyA: 0x3a0624, bodyB: 0x12040e },
   // Siphon — a flat crimson-and-violet gem that stops short of the orbits and lends armour to everything near it.
-  { kind: 9, name: 'Siphon', shape: 'gem', hp: 8, speed: 0.62, speedJitter: 0.04, coreDamage: 1, score: 60, size: 0.5, spin: 1.0, mass: 1.6, armor: 0.25, weight: 1, boss: false, cage: false, stride: 0, hold: 12, aura: 2.6, edge: 0xff3048, hot: 0xd8b8ff, bodyA: 0x3a1070, bodyB: 0x10052a },
+  { kind: 9, name: 'Siphon', shape: 'gem', hp: 8, speed: 0.62, speedJitter: 0.04, coreDamage: 1, score: 60, size: 0.5, spin: 1.0, mass: 1.6, armor: 0.25, weight: 1, boss: false, cage: false, stride: 0, hold: 12, aura: 2.6, holdMin: 5.8, holdMax: 6.8, shoot: 0, jam: 0, edge: 0xff3048, hot: 0xd8b8ff, bodyA: 0x3a1070, bodyB: 0x10052a },
+  // Spire — a crimson tower that stops near the rim and fires a noise bolt at the heart every other downbeat.
+  { kind: 10, name: 'Spire', shape: 'spire', hp: 4, speed: 0.6, speedJitter: 0.04, coreDamage: 1, score: 50, size: 0.5, spin: 0.8, mass: 1.4, armor: 0, weight: 1, boss: false, cage: false, stride: 0, hold: 14, aura: 0, holdMin: 7.2, holdMax: 8.4, shoot: 2, jam: 0, edge: 0xff3048, hot: 0xffb0a0, bodyA: 0x5a0a16, bodyB: 0x1e0408 },
+  // Jammer — a near-black hourglass with crimson edges that stops short of the orbits and mutes the beat nodes facing it.
+  { kind: 11, name: 'Jammer', shape: 'hourglass', hp: 7, speed: 0.66, speedJitter: 0.04, coreDamage: 1, score: 70, size: 0.52, spin: 1.6, mass: 1.5, armor: 0, weight: 1, boss: false, cage: false, stride: 0, hold: 11, aura: 0, holdMin: 5.4, holdMax: 6.6, shoot: 0, jam: 1, edge: 0xff3048, hot: 0xff9a8a, bodyA: 0x14040a, bodyB: 0x040104 },
 ];
 
-/** The Siphon's lent armour, and where it stops to lend it (just outside orbit C). */
+/** The Siphon's lent armour (it stops just outside orbit C to lend it: its `holdMin` / `holdMax`). */
 export const SIPHON = {
-  holdMin: 5.8,
-  holdMax: 6.8,
   /** Fraction of non-piercing damage an enemy inside the aura shrugs off. */
   armor: 0.4,
   /** The lent armour outlasts the aura by this long (so it does not flicker at the edge). */
@@ -435,6 +474,78 @@ export const SPLITTER = {
   scatterSpin: 0.9,
   /** A fresh Mite ignores damage this long, so the blast that broke the Splitter does not erase the split. */
   graceSec: 0.3,
+} as const;
+
+/**
+ * Noise bolts: what a Spire (and a boss) throws at the heart. Slow enough to read and walk out
+ * of; a JUST or SUPER JUST pulse wave erases the ones its front reaches, nothing else does.
+ */
+export const NOISE_SHOT = {
+  /** World units per second: an aimed bolt, and the slower ones of a boss's fan. */
+  speed: 3.7,
+  fanSpeed: 3.0,
+  /** Angle between neighbours of a three-way fan (rad). */
+  fanSpread: 0.3,
+  radius: 0.2,
+  damage: 1,
+  /** Score for erasing one with a JUST. */
+  cancelScore: 15,
+  /** A bolt is gone once it is this far past the arena's boundary. */
+  exitMargin: 1.0,
+  /** A shooter starts counting once it is within this much of its holding distance. */
+  readySlack: 0.9,
+} as const;
+
+export const MAX_NOISE_SHOTS = 48;
+
+/**
+ * Dissonance zones: a crimson circle on the floor, fixed in the world, that fills for exactly
+ * one cycle from the downbeat it appears on and goes off on the next. A heart still inside is struck.
+ */
+export const HAZARD = {
+  radiusMin: 1.65,
+  radiusMax: 2.1,
+  damage: 1,
+  /** The afterglow of one that went off. */
+  fadeSec: 0.25,
+  /** A second or third zone lands this far from the heart, on the side it is heading for. */
+  nearMin: 2.3,
+  nearMax: 3.1,
+  /** How many at once: Twin Prism (in turn with its rows), Poly-Overlord (with its sidestep and its charge), an ordinary wave. */
+  prismZones: [1, 2],
+  overlordZones: [2, 3],
+  waveZones: [1, 2],
+  /** Ordinary waves of the last stage and the Encore: zones every this-many cycles. */
+  waveFromStage: 3,
+  waveEveryCycles: [3, 4],
+} as const;
+
+export const MAX_HAZARDS = 8;
+
+/** The Jammer mutes beat nodes only while it is this close to the heart. */
+export const JAMMER = {
+  range: 7.5,
+  /** Seconds between two flickers of the thread that ties it to the nodes it mutes. */
+  threadEverySec: 0.38,
+} as const;
+
+/**
+ * Bracing: every wave from the heart that pushes an enemy (manual pulse, Coincidence Burst,
+ * the recoil when struck) makes the next push weaker — factor 1 / (1 + stress × gain), never
+ * below `minFactor`. Stress fades with `decaySec`. A counter and a boss's own recoil ignore it.
+ */
+export const KNOCK = {
+  /** Each wave that pushes an enemy adds 1 to its stress; the next push is worth 1 / (1 + stress × gain) … */
+  gain: 0.65,
+  /** … but never less than this. */
+  minFactor: 0.25,
+  /**
+   * Stress drains with this time constant. Measured: at 3.5 s the three JUSTs a cycle of Stage 3 pin every
+   * enemy at the floor for good (a pulse pushes nothing, and perfect timing loses to a pack that walks in);
+   * at 2.0 s they settle near ×0.45, and only rhythms that burst on every beat (4:4, 5:5:5) reach the floor.
+   */
+  decaySec: 2.0,
+  maxStress: 6,
 } as const;
 
 /** Three stages of five waves; the fifth wave of each is its boss. */

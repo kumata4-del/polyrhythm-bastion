@@ -26,7 +26,7 @@ import {
   type OfferContext,
   type RunStats,
 } from '../src/game/sim/cards';
-import { LAST_WAVE, stageOf, waveInStage, type WavePlan } from '../src/game/sim/waves';
+import { LAST_WAVE, stageOf, telegraphSecAt, waveInStage, type WavePlan } from '../src/game/sim/waves';
 
 /** Checks shared by the property tests: what any run's stats, any card on offer and any wave plan must satisfy. */
 
@@ -156,20 +156,23 @@ export function expectSaneWave(w: WavePlan, index: number): void {
     expect(ENEMY_SPECS[s.kind]).toBeDefined();
     if (i > 0) expect(s.t).toBeGreaterThanOrEqual(w.spawns[i - 1].t);
   }
-  expect(w.spawns[0].t).toBeGreaterThanOrEqual(SECTORS.telegraphSec);
+  // Each stage has its own warning time (shorter later), and the plan honours it.
+  const telegraph = telegraphSecAt(w.stage);
+  expect(w.spawns[0].t).toBeGreaterThanOrEqual(telegraph);
   expect(w.duration).toBe(w.spawns[w.spawns.length - 1].t);
 
   expect(w.sectors.length).toBeGreaterThan(0);
   for (let p = 0; p < w.sectors.length; p++) {
     const ph = w.sectors[p];
     expect(ph.t0).toBeLessThanOrEqual(ph.t1);
-    expect(ph.dirs.length === 1 || ph.dirs.length === 2).toBe(true);
+    expect(ph.dirs.length).toBeGreaterThanOrEqual(1);
+    expect(ph.dirs.length).toBeLessThanOrEqual(SECTORS.maxDirsPerPhase);
     for (const d of ph.dirs) expect(Number.isFinite(d)).toBe(true);
-    expect(ph.t0).toBeGreaterThanOrEqual(SECTORS.telegraphSec);
+    expect(ph.t0).toBeGreaterThanOrEqual(telegraph);
     // Sectors open one after another …
     if (p > 0) expect(ph.t0).toBeGreaterThan(w.sectors[p - 1].t0);
-    // … and the telegraph slot a sector uses (shared with the one two before it) is free by the time its warning starts.
-    if (p > 1) expect(ph.t0 - SECTORS.telegraphSec).toBeGreaterThan(w.sectors[p - 2].t1);
+    // … and the telegraph slots a phase uses (shared with the one two before it) are free by the time its warning starts.
+    if (p > 1) expect(ph.t0 - telegraph).toBeGreaterThan(w.sectors[p - 2].t1);
   }
 
   // The warning is honest: every enemy enters through a sector that is lit at that moment, inside its arc.

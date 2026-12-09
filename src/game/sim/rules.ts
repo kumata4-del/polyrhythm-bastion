@@ -1,4 +1,4 @@
-import { ARENA, BALANCE, BOSS, KIND, SIPHON, SPLITTER, TIMING_GUIDE } from '../config';
+import { ARENA, BALANCE, BOSS, HAZARD, INITIAL_VOICES, KIND, KNOCK, MAX_BEATS, SECTORS, SIPHON, SPLITTER, TIMING_GUIDE, TWO_PI, type VoiceCfg } from '../config';
 
 /**
  * The rules of the manual pulse, the Coincidence Burst and the small numeric decisions
@@ -228,4 +228,216 @@ export function bossTells(left: number): boolean {
 export function canParry(charging: boolean, r: number, size: number, knock: number): boolean {
   if (charging) return true;
   return knock <= 1 && r <= BALANCE.coreRadius + size * 0.5 + BOSS.parryRange;
+}
+
+// ---------------------------------------------------------------------------
+// Bracing against the heart's waves
+// ---------------------------------------------------------------------------
+
+/** How much of a wave's push gets through to an enemy that has been pushed `stress` times lately. */
+export function knockbackFactor(stress: number): number {
+  return Math.max(KNOCK.minFactor, 1 / (1 + Math.max(0, stress) * KNOCK.gain));
+}
+
+/** Stress fades by itself: after `dt` seconds this much is left. */
+export function decayKnockStress(stress: number, dt: number): number {
+  return Math.max(0, stress) * Math.exp(-Math.max(0, dt) / KNOCK.decaySec);
+}
+
+/** One more push taken. */
+export function addKnockStress(stress: number): number {
+  return Math.min(KNOCK.maxStress, Math.max(0, stress) + 1);
+}
+
+// ---------------------------------------------------------------------------
+// Noise bolts and dissonance zones
+// ---------------------------------------------------------------------------
+
+/** Only a pulse on the beat erases a noise bolt: timing is the defence. */
+export function canCancelNoiseShot(judge: Judgement): boolean {
+  return isJust(judge);
+}
+
+/** Where a dissonance zone aimed at (x, z) actually lands: never outside the room the heart can move in. */
+export function placeHazard(x: number, z: number, out: { x: number; z: number }): void {
+  const r = Math.hypot(x, z);
+  if (!Number.isFinite(r)) {
+    out.x = 0;
+    out.z = 0;
+    return;
+  }
+  const k = r > ARENA.moveRadius ? ARENA.moveRadius / r : 1;
+  out.x = x * k;
+  out.z = z * k;
+}
+
+/**
+ * How far a zone has filled: 0 on the downbeat it appeared on, 1 one cycle later (when it goes off).
+ * Read off the song's own phase (cycles), so it follows the tempo and never drifts.
+ */
+export function hazardProgress(bornPhase: number, phaseNow: number): number {
+  const p = phaseNow - bornPhase;
+  return p > 0 ? Math.min(1, p) : 0;
+}
+
+/** A zone that goes off strikes the heart when the heart's centre is inside it. */
+export function hazardHits(coreX: number, coreZ: number, x: number, z: number, radius: number): boolean {
+  return Math.hypot(coreX - x, coreZ - z) <= radius;
+}
+
+/** One zone on the floor. */
+export interface HazardSpot {
+  x: number;
+  z: number;
+  radius: number;
+}
+
+/** How far past the first zone's outline the way out lies, and how clear of every other zone it is kept. */
+const HAZARD_EXIT_PAST = 0.25;
+const HAZARD_EXIT_CLEAR = 0.3;
+
+/**
+ * The way out that is always left open when zones are laid on a heart at (cx, cz): the point
+ * just past the first zone's outline on the side of the arena's centre (a heart at the centre
+ * leaves against its heading). It is inside the heart's room, and no zone covers it.
+ */
+export function hazardExit(cx: number, cz: number, vx: number, vz: number, radius: number, out: { x: number; z: number }): void {
+  const c = Math.hypot(cx, cz);
+  const v = Math.hypot(vx, vz);
+  let ux = 1;
+  let uz = 0;
+  if (c > 0.2) {
+    ux = -cx / c;
+    uz = -cz / c;
+  } else if (v > 1e-3) {
+    ux = -vx / v;
+    uz = -vz / v;
+  }
+  const far = radius + HAZARD_EXIT_PAST;
+  out.x = cx + ux * far;
+  out.z = cz + uz * far;
+}
+
+const exitScratch = { x: 0, z: 0 };
+const spotScratch = { x: 0, z: 0 };
+
+/**
+ * Lay up to `count` zones for a heart at (cx, cz) moving at (vx, vz). The first lies under the
+ * heart; the others land ahead of it and to its side, where it would run to. Every centre is
+ * inside the heart's room, and the way out of `hazardExit` is never covered: a zone that would
+ * cover it is turned aside, or left out.
+ *
+ * @returns how many were written to `out` (at least one)
+ */
+export function layHazards(cx: number, cz: number, vx: number, vz: number, count: number, rand: () => number, out: HazardSpot[]): number {
+  const want = Math.min(out.length, Math.max(1, Math.round(count)));
+  const size = (): number => HAZARD.radiusMin + rand() * (HAZARD.radiusMax - HAZARD.radiusMin);
+  placeHazard(cx, cz, spotScratch);
+  const first = out[0];
+  first.x = spotScratch.x;
+  first.z = spotScratch.z;
+  first.radius = size();
+  hazardExit(first.x, first.z, vx, vz, first.radius, exitScratch);
+
+  const speed = Math.hypot(vx, vz);
+  const heading = speed > 0.5 ? Math.atan2(vx, -vz) : rand() * TWO_PI;
+  let n = 1;
+  for (let j = 1; j < want; j++) {
+    const radius = size();
+    const dist = HAZARD.nearMin + rand() * (HAZARD.nearMax - HAZARD.nearMin);
+    // The second lands ahead, the third to one side.
+    let angle = heading + (j === 1 ? (rand() - 0.5) * 0.6 : (rand() < 0.5 ? -1 : 1) * (1.3 + rand() * 0.7));
+    for (let attempt = 0; attempt < 9; attempt++) {
+      placeHazard(first.x + Math.sin(angle) * dist, first.z - Math.cos(angle) * dist, spotScratch);
+      if (Math.hypot(spotScratch.x - exitScratch.x, spotScratch.z - exitScratch.z) > radius + HAZARD_EXIT_CLEAR) {
+        const spot = out[n++];
+        spot.x = spotScratch.x;
+        spot.z = spotScratch.z;
+        spot.radius = radius;
+        break;
+      }
+      angle += 0.7;
+    }
+  }
+  return n;
+}
+
+/**
+ * Whether a kind that holds its distance stands still here: within its holding distance of the
+ * heart, and inside the arena (`worldR` is its distance from the arena's centre). One that is close
+ * enough but still out past the rim keeps walking in, to where it can be hit.
+ */
+export function holdsHere(r: number, holdR: number, worldR: number): boolean {
+  return r <= holdR && worldR <= ARENA.radius - ARENA.holdInset;
+}
+
+// ---------------------------------------------------------------------------
+// The Jammer
+// ---------------------------------------------------------------------------
+
+/** A beat node that shares its spot with a resonance node (orbit A only): `gates` nodes spaced evenly from the downbeat. */
+export function isGateNode(k: number, n: number, gates: number): boolean {
+  return gates > 0 && (k * gates) % n === 0;
+}
+
+/**
+ * The beat node a Jammer mutes on an orbit of `n` beats: the one whose spoke points nearest to
+ * the Jammer. A node that stands where a resonance node does is never muted — the next nearest
+ * is taken instead, or none (-1) when every node is one.
+ *
+ * @param theta the Jammer's direction from the heart (rad, 0 = -Z)
+ * @param yaw   how far the orbits are turned (the rings' rotation about Y)
+ * @param gates resonance nodes on this orbit (orbit A), 0 on the others
+ */
+export function jamTarget(theta: number, yaw: number, n: number, gates: number): number {
+  if (!(n >= 1) || !Number.isFinite(theta) || !Number.isFinite(yaw)) return -1;
+  // A node at angle a on its orbit points at a - yaw in the world.
+  const local = theta + yaw;
+  let best = -1;
+  let bestGap = Infinity;
+  for (let k = 0; k < n; k++) {
+    if (isGateNode(k, n, gates)) continue;
+    let gap = Math.abs((k / n) * TWO_PI - local) % TWO_PI;
+    if (gap > Math.PI) gap = TWO_PI - gap;
+    if (gap < bestGap) {
+      bestGap = gap;
+      best = k;
+    }
+  }
+  return best;
+}
+
+// ---------------------------------------------------------------------------
+// The rim's warning arcs
+// ---------------------------------------------------------------------------
+
+/** The arc a sector uses on the rim: phase p owns (p % 2) × maxDirsPerPhase + {0, 1, 2}, so two phases running never share one. */
+export function telegraphSlot(phase: number, dir: number): number {
+  return (phase % 2) * SECTORS.maxDirsPerPhase + dir;
+}
+
+// ---------------------------------------------------------------------------
+// Free mode (open once the game has been cleared)
+// ---------------------------------------------------------------------------
+
+/**
+ * The beats one orbit may be given in Free mode: 1 … MAX_BEATS, and 0 (silent) for orbits B and C.
+ * Orbit A always sounds — the resonance nodes stand on it. Anything unreadable falls back to the
+ * orbit's usual count.
+ */
+export function clampFreeBeats(voice: number, n: number): number {
+  const min = voice === 0 ? 1 : 0;
+  if (!Number.isFinite(n)) return INITIAL_VOICES[voice]?.n ?? 1;
+  return Math.min(MAX_BEATS, Math.max(min, Math.round(n)));
+}
+
+/**
+ * The orbits a Free run opens with. A silent orbit keeps its usual beat count, so that the card
+ * that awakens it later has something to offer.
+ */
+export function freeVoices(beats: readonly number[]): VoiceCfg[] {
+  return INITIAL_VOICES.map((v, i) => {
+    const n = clampFreeBeats(i, beats[i] ?? v.n);
+    return n > 0 ? { n, enabled: true } : { n: v.n, enabled: false };
+  });
 }

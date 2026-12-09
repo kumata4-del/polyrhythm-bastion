@@ -4,6 +4,7 @@ import { LAST_WAVE, stageOf, waveInStage } from '../game/sim/waves';
 import { useGameStore } from '../store';
 import { CardGlyph } from './CardGlyph';
 import { gameRef } from './gameRef';
+import { RhythmPicker } from './RhythmPicker';
 
 const VOICE_TONE = ['text-voice-a', 'text-voice-b', 'text-voice-c'] as const;
 
@@ -42,6 +43,7 @@ export function GameOverOverlay() {
   const bestStreak = useGameStore((s) => s.bestStreak);
   const voices = useGameStore((s) => s.voices);
   const summary = useGameStore((s) => s.summary);
+  const freeRun = useGameStore((s) => s.freeRun);
   const won = phase === 'victory';
   const open = phase === 'gameover' || won;
   const [ready, setReady] = useState(false);
@@ -59,6 +61,8 @@ export function GameOverOverlay() {
     if (!ready) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
+      // Enter or Space on the rhythm choices below presses that choice, nothing more.
+      if ((e.code === 'Enter' || e.code === 'Space') && e.target instanceof Element && e.target.closest('[data-rhythm-picker]')) return;
       // After the last stage, Enter carries the run on into the Encore; R starts over.
       if (won && e.code === 'Enter') {
         e.preventDefault();
@@ -73,7 +77,8 @@ export function GameOverOverlay() {
   }, [ready, won]);
 
   if (!open || !ready) return null;
-  const newBest = score > 0 && score >= best;
+  // A Free run is off the record.
+  const newBest = !freeRun && score > 0 && score >= best;
   const pulses = summary ? summary.super + summary.just + summary.good + summary.miss : 0;
 
   return (
@@ -88,7 +93,9 @@ export function GameOverOverlay() {
       }`}
     >
       <div className="flex flex-col items-center gap-4">
-        <p className={`hud-label animate-rise-in ${won ? 'text-unison' : 'text-noise'}`}>{won ? 'All stages clear' : 'The noise broke through'}</p>
+        <p className={`hud-label animate-rise-in ${won ? 'text-unison' : 'text-noise'}`}>{won ? 'All stages clear' : 'The noise broke through'}
+          {freeRun ? ' · Free' : ''}
+        </p>
         <h2
           className={`glow-strong animate-rise-in pl-[0.6em] font-display text-[clamp(26px,6vw,72px)] font-bold uppercase leading-none tracking-[0.6em] [animation-delay:100ms] ${
             won ? 'text-unison' : 'text-ink'
@@ -156,6 +163,7 @@ export function GameOverOverlay() {
           </button>
         </div>
         <p className="hud-label">{won ? 'Enter · Encore — R · Play again' : 'Enter · R'}</p>
+        <RhythmPicker label={won ? 'Play again with' : 'Retry with'} className="mt-1" />
       </div>
     </div>
   );

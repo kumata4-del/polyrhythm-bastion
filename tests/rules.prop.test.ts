@@ -1,6 +1,9 @@
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
-import { BALANCE, KIND, MAX_BEATS, SPLITTER } from '../src/game/config';
+import { BALANCE, INITIAL_VOICES, KIND, MAX_BEATS, SPLITTER } from '../src/game/config';
+import { cardPool, initialStats } from '../src/game/sim/cards';
+import { clampFreeBeats, freeVoices } from '../src/game/sim/rules';
+import { expectOfferable } from './checks';
 import { armorDamage, burstCharge, comboMult, isJust, judgePulse, miteShielded, nextCombo, nextStreak, pulseCooldown, type Judgement } from '../src/game/sim/rules';
 import { voicesArb } from './support';
 
@@ -188,6 +191,57 @@ describe('small rules', () => {
         expect(through).toBeGreaterThanOrEqual(0);
         expect(through).toBeLessThanOrEqual(amount);
         if (pierce || armor === 0) expect(through).toBe(amount);
+      }),
+    );
+  });
+});
+
+describe('Free mode', () => {
+  const anyNumber = fc.oneof(fc.integer({ min: -20, max: 40 }), fc.double({ min: -20, max: 40, noNaN: true }), fc.constantFrom(NaN, Infinity, -Infinity));
+
+  it('whatever is asked for, orbit A sounds, every orbit has 1 to 9 beats, and B and C are silent exactly at 0', () => {
+    fc.assert(
+      fc.property(fc.array(anyNumber, { maxLength: 5 }), (beats) => {
+        const voices = freeVoices(beats);
+        expect(voices.length).toBe(INITIAL_VOICES.length);
+        expect(voices[0].enabled).toBe(true);
+        voices.forEach((v, i) => {
+          expect(Number.isInteger(v.n)).toBe(true);
+          expect(v.n).toBeGreaterThanOrEqual(1);
+          expect(v.n).toBeLessThanOrEqual(MAX_BEATS);
+          const asked = clampFreeBeats(i, beats[i] ?? INITIAL_VOICES[i].n);
+          expect(v.enabled).toBe(asked > 0);
+          // A sounding orbit has the beats asked for; a silent one keeps its usual count for the card that wakes it.
+          expect(v.n).toBe(asked > 0 ? asked : INITIAL_VOICES[i].n);
+        });
+      }),
+    );
+  });
+
+  it('stepping a count up or down never leaves the range, and a count in range is left alone', () => {
+    fc.assert(
+      fc.property(fc.integer({ min: 0, max: 2 }), fc.integer({ min: 0, max: MAX_BEATS }), fc.array(fc.constantFrom(-1, 1), { maxLength: 40 }), (voice, start, steps) => {
+        const min = voice === 0 ? 1 : 0;
+        let n = clampFreeBeats(voice, start);
+        for (const step of steps) {
+          const next = clampFreeBeats(voice, n + step);
+          expect(next).toBeGreaterThanOrEqual(min);
+          expect(next).toBeLessThanOrEqual(MAX_BEATS);
+          expect(Math.abs(next - n)).toBeLessThanOrEqual(1);
+          n = next;
+        }
+        expect(clampFreeBeats(voice, n)).toBe(n);
+      }),
+    );
+  });
+
+  it('any Free opening is a run the cards can build on: every card offered is one that can be taken', () => {
+    fc.assert(
+      fc.property(fc.integer({ min: 1, max: MAX_BEATS }), fc.integer({ min: 0, max: MAX_BEATS }), fc.integer({ min: 0, max: MAX_BEATS }), fc.integer({ min: 1, max: 30 }), (a, b, c, wave) => {
+        const ctx = { voices: freeVoices([a, b, c]), stats: initialStats(), hp: BALANCE.coreMaxHp, maxHp: BALANCE.coreMaxHp, wave };
+        const pool = cardPool(ctx);
+        expect(pool.length).toBeGreaterThan(0);
+        for (const w of pool) expectOfferable(w.card, ctx);
       }),
     );
   });

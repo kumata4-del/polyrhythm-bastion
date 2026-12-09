@@ -22,9 +22,17 @@ interface BeatNode {
   /** Height of the crystal above the track, in the orbit's own frame: where its attacks leave from. */
   muzzleY: number;
   baseEmissiveHex: number;
+  /** Colours to return to when a Jammer lets go. */
+  baseColorHex: number;
+  haloColorHex: number;
+  /** Muted by a Jammer: it does not fire, and shows it. */
+  jammed: boolean;
   flash: number;
   coincidenceFlash: number;
 }
+
+/** A muted crystal: dark, with the noise's crimson flickering through it. */
+const JAM_BODY = 0x2a0a12;
 
 interface CometTrail {
   mesh: THREE.Mesh;
@@ -204,6 +212,8 @@ export class VoiceRings {
   private readonly mountGeo = new THREE.CylinderGeometry(0.045, 0.1, 0.09, 6);
   /** Resonance nodes on orbit A: its beat crystals that share a spot with one step aside for it. */
   private resonance = 0;
+  /** Drives the flicker of muted nodes. */
+  private jamClock = 0;
   private readonly crystalGeos = [crystalGeometry(0), crystalGeometry(1), crystalGeometry(2)];
   private readonly shared: ReadonlySet<THREE.BufferGeometry>;
   private meridian: Ribbon[] = [];
@@ -437,6 +447,9 @@ export class VoiceRings {
         baseScale,
         muzzleY,
         baseEmissiveHex: baseEmissive,
+        baseColorHex: isBeat0 ? COLORS.goldDeep : spec.primary,
+        haloColorHex: isBeat0 ? COLORS.goldWarm : spec.primary,
+        jammed: false,
         flash: 0,
         coincidenceFlash: 0,
       });
@@ -542,6 +555,22 @@ export class VoiceRings {
     return layer.group.localToWorld(out);
   }
 
+  /**
+   * Which beat nodes of orbit `v` a Jammer is muting (bit k = node k). A muted crystal goes dark
+   * and flickers crimson; let go, it takes its own colours back at once.
+   */
+  setJammed(v: number, mask: number): void {
+    const layer = this.layers[v];
+    if (!layer) return;
+    for (const node of layer.nodes) {
+      const jammed = ((mask >> node.index) & 1) === 1;
+      if (jammed === node.jammed) continue;
+      node.jammed = jammed;
+      node.coreMat.color.setHex(jammed ? JAM_BODY : node.baseColorHex);
+      node.haloMat.color.setHex(jammed ? COLORS.noise : node.haloColorHex);
+    }
+  }
+
   /** Let one orbit's nodes recede (card preview draws a ghost over them). */
   setDim(v: number, amount: number): void {
     const layer = this.layers[v];
@@ -608,6 +637,7 @@ export class VoiceRings {
    * @param playing  whether the sequencer is running (long trails) or idle
    */
   update(dt: number, cyclePos: number, playing: boolean, cycleSec: number): void {
+    this.jamClock += dt;
     const speedFactor = Math.max(0.75, Math.min(1.3, 3.2 / cycleSec));
     const targetArc = playing ? 0.95 * speedFactor : 0.24;
     const decayFast = Math.exp(-dt * 6.5);
@@ -649,6 +679,19 @@ export class VoiceRings {
       for (const node of layer.nodes) {
         // The crystals turn slowly on their mounts: they are objects, not dots.
         node.coreMesh.rotation.y += dt * (node.isBeat0 ? 0.9 : 0.55);
+        if (node.jammed) {
+          // Muted: no strike, no flare — a dim crystal with an unsteady crimson light in it.
+          const f = 0.5 + 0.5 * Math.sin(this.jamClock * 23 + node.index * 1.7) * Math.sin(this.jamClock * 7.3 + node.index);
+          node.flash = 0;
+          node.coincidenceFlash = 0;
+          node.coreMesh.scale.copy(node.baseScale).multiplyScalar(0.86);
+          node.coreMat.emissive.setHex(COLORS.noise);
+          node.coreMat.emissiveIntensity = 0.08 + 0.3 * f;
+          node.haloMesh.scale.set(1, 1, 1);
+          node.haloMat.opacity = 0.1 + 0.2 * f;
+          node.flare.visible = false;
+          continue;
+        }
         if (node.flash > 0 || node.coincidenceFlash > 0) {
           node.flash *= decayFast;
           node.coincidenceFlash *= decayMed;

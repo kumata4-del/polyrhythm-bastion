@@ -358,8 +358,11 @@ export function cardPool(ctx: OfferContext): Weighted[] {
         stat: `軌道${VOICE_NAMES[locked]} を解放`,
         from: '–',
         to: `${ctx.voices[locked].n}拍`,
-        gain: `${ratioText(next)} · スプラッシュ球`,
-        desc: `第3の軌道（${ctx.voices[locked].n}拍）を解放する。着弾で弾けて周囲を巻き込み、減速させるスプラッシュ球を撃つ。威力は他の軌道の強化に合わせて始まる。同時着弾は1周 ${before} 回から ${after} 回になる。`,
+        gain: `${ratioText(next)} · ${locked === 2 ? 'スプラッシュ球' : locked === 1 ? 'ホーミング球' : '貫通球'}`,
+        // Orbit C in an ordinary run; a Free run may have left B silent instead.
+        desc: `${locked === 2 ? '第3の軌道' : `軌道${VOICE_NAMES[locked]}`}（${ctx.voices[locked].n}拍）を解放する。${
+          locked === 2 ? '着弾で弾けて周囲を巻き込み、減速させるスプラッシュ球を撃つ。' : locked === 1 ? '飛びながら近くの敵を追うホーミング球を撃つ。' : '敵を貫いて飛ぶ貫通球を撃つ。'
+        }威力は他の軌道の強化に合わせて始まる。同時着弾は1周 ${before} 回から ${after} 回になる。`,
         preview: next,
       },
     });

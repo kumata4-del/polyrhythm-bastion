@@ -1,6 +1,7 @@
-import { PRESETS } from '../game/config';
+import { FREE_PRESET, PRESETS } from '../game/config';
 import { useGameStore } from '../store';
 import { gameRef } from './gameRef';
+import { RhythmPicker } from './RhythmPicker';
 
 const TONES = ['text-voice-a', 'text-voice-b', 'text-voice-c'] as const;
 
@@ -14,7 +15,10 @@ export function TitleOverlay() {
   const audioOk = useGameStore((s) => s.audioOk);
   // The opening rhythm: the motif under the title shows the one that is chosen.
   const preset = useGameStore((s) => s.preset);
-  const beats = (PRESETS[preset] ?? PRESETS[0]).beats;
+  const cleared = useGameStore((s) => s.cleared);
+  const freeBeats = useGameStore((s) => s.freeBeats);
+  // Free mode (open once the game has been cleared): the beats set by hand, 0 = that orbit is silent.
+  const beats: readonly number[] = cleared && preset === FREE_PRESET ? freeBeats : (PRESETS[preset] ?? PRESETS[0]).beats;
   const open = phase === 'title';
 
   return (
@@ -42,37 +46,14 @@ export function TitleOverlay() {
           </h1>
           <div className="mt-8 flex animate-rise-in flex-col items-center gap-[11px] [animation-delay:260ms]" aria-hidden="true">
             {beats.map((n, v) => (
-              <div key={v} className={`relative flex w-52 justify-between ${TONES[v]} before:absolute before:inset-x-0 before:top-1/2 before:h-px before:bg-current before:opacity-25`}>
+              <div key={v} className={`relative flex w-52 justify-between ${TONES[v]} ${n === 0 ? 'opacity-40' : ''} before:absolute before:inset-x-0 before:top-1/2 before:h-px before:bg-current before:opacity-25`}>
                 {Array.from({ length: n + 1 }, (_, i) => (
                   <span key={i} className={`relative h-[5px] w-[5px] rounded-full bg-current shadow-[0_0_8px_currentColor] ${i === n ? 'invisible' : ''}`} />
                 ))}
               </div>
             ))}
           </div>
-          <div role="radiogroup" aria-label="開始時のリズム" className="pointer-events-auto mt-5 flex animate-rise-in flex-wrap items-center justify-center gap-x-2 [animation-delay:340ms]">
-            {PRESETS.map((p, i) => (
-              <button
-                key={p.name}
-                type="button"
-                role="radio"
-                aria-checked={i === preset}
-                disabled={!open}
-                onClick={(e) => {
-                  // The screen behind is one big start button: choosing a rhythm must not start the run.
-                  e.stopPropagation();
-                  gameRef.current?.setPreset(i);
-                }}
-                className={`hud-label flex min-h-9 items-baseline gap-[0.7em] px-3 transition-colors duration-200 hover:text-ink focus-visible:text-ink focus-visible:underline focus-visible:underline-offset-4 focus-visible:outline-none ${
-                  i === preset ? 'glow text-unison' : 'text-ink-dim'
-                }`}
-              >
-                <span className="font-mono text-[11px] tracking-[0.08em] tabular-nums">
-                  {p.beats[0]} : {p.beats[1]}
-                </span>
-                {p.name}
-              </button>
-            ))}
-          </div>
+          <RhythmPicker disabled={!open} className="mt-5 animate-rise-in [animation-delay:340ms]" />
         </div>
 
         <div className="flex flex-col items-center gap-7">

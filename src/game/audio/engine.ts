@@ -94,6 +94,9 @@ export class AudioEngine {
   /** The pulse multiplier, 0..1 of its range. */
   private intensity = 0;
   private frozenPos = 0;
+  /** Beat nodes a Jammer is muting, one bit mask per orbit (bit k = node k): they sound as a damped thud. */
+  private readonly jam = [0, 0, 0];
+  private lastCancelSfx = -Infinity;
   /** While true, scheduled sources are one-shots that outlive the music bus. */
   private inSfx = false;
 
@@ -194,6 +197,7 @@ export class AudioEngine {
     this.layerBus = layer;
     this.lastChordTime = -Infinity;
     this.frozenPos = 0;
+    this.jam[0] = this.jam[1] = this.jam[2] = 0;
 
     this.model.start(t + START_LEAD_SEC, cfg);
     this.running = true;
@@ -261,6 +265,11 @@ export class AudioEngine {
     return this.ctx ? this.ctx.currentTime : 0;
   }
 
+  /** The song's phase in cycles since it began (whole numbers are bar lines), straight from the audio clock. */
+  phase(): number {
+    return this.ctx ? this.model.phaseAt(this.ctx.currentTime) : 0;
+  }
+
   /** Shared cycle position 0..1, straight from the audio clock. */
   cyclePos(): number {
     if (!this.ctx || !this.running) return this.frozenPos;
@@ -306,6 +315,11 @@ export class AudioEngine {
     const t = this.ctx.currentTime;
     this.master.gain.cancelScheduledValues(t);
     this.master.gain.setTargetAtTime(muted ? 0 : MASTER_GAIN, t, 0.015);
+  }
+
+  /** Which beat nodes of an orbit a Jammer is muting (bit k = node k). Beats already scheduled keep the sound they have. */
+  setJammed(voice: number, mask: number): void {
+    if (voice >= 0 && voice < this.jam.length) this.jam[voice] = mask;
   }
 
   /**
@@ -459,6 +473,13 @@ export class AudioEngine {
   // Voices (ported from the reference visualiser)
   // -------------------------------------------------------------------------
 
+  /** A beat node muted by a Jammer: the note is gone, a short dead thud is left where it was. */
+  private playMuted(time: number, dest: AudioNode): void {
+    const t = Math.max(this.now(), time);
+    this.tone({ freq: 96, endFreq: 60, sweepSec: 0.05, t, atk: 0.002, dec: 0.06, gain: 0.15, dest });
+    this.noiseBurst(t, dest, 'lowpass', 420, 0.7, 0.09, 0.001, 0.045);
+  }
+
   /** Voice A: warm low wooden pluck (marimba). `freq` is its fundamental. */
   private playVoiceA(time: number, down: boolean, dest: AudioNode, freq: number): void {
     const t = Math.max(this.now(), time);
@@ -551,7 +572,9 @@ export class AudioEngine {
       const n = Math.round(ev.beatIndex / Math.max(1e-6, ev.cyclePos));
       freq = line.pool[(line.homeIdx + motif[(ev.beatIndex - 1 + n) % motif.length]) % line.pool.length];
     }
-    if (ev.voice === 0) this.playVoiceA(ev.time, ev.isDownbeat, dest, freq);
+    const muted = ((this.jam[ev.voice] >> ev.beatIndex) & 1) === 1;
+    if (muted) this.playMuted(ev.time, dest);
+    else if (ev.voice === 0) this.playVoiceA(ev.time, ev.isDownbeat, dest, freq);
     else if (ev.voice === 1) this.playVoiceB(ev.time, ev.isDownbeat, dest, freq);
     else this.playVoiceC(ev.time, ev.isDownbeat, dest, freq);
 
@@ -572,7 +595,7 @@ export class AudioEngine {
       const t = Math.max(this.now(), ev.time);
       const u = (this.intensity - MUSIC.tickFrom) / Math.max(1e-6, 1 - MUSIC.tickFrom);
       this.noiseBurst(t, layer, 'highpass', 9200, 0.7, 0.011 + 0.007 * u, 0.001, 0.028);
-      if (this.intensity >= MUSIC.sparkleFrom) {
+      if (this.intensity >= MUSIC.sparkleFrom && !muted) {
         this.tone({ freq: freq * (ev.voice === 0 ? 4 : 2), t, atk: 0.001, dec: 0.22, gain: 0.02, dest: layer });
       }
     }
@@ -732,6 +755,47 @@ export class AudioEngine {
       this.tone({ freq: 196, endFreq: 73.42, sweepSec: 0.12, t, atk: 0.002, dec: 0.4, gain: 0.36, dest });
       this.noiseBurst(t, dest, 'highpass', 6000, 0.7, 0.09, 0.001, 0.18);
       this.noiseBurst(t, dest, 'bandpass', 1200, 0.8, 0.1, 0.002, 0.12, 3400);
+    });
+  }
+
+  /** A noise bolt leaves its Spire (or a boss): a short dry rasp, no pitch. */
+  sfxNoiseShot(): void {
+    this.sfx((dest, t) => {
+      this.noiseBurst(t, dest, 'bandpass', 1500, 2.2, 0.05, 0.002, 0.09, 520);
+    });
+  }
+
+  /** A JUST wave erases a noise bolt: a small snap. Unpitched — the wave reaches it off the beat. */
+  sfxShotCancel(): void {
+    this.sfx((dest, t) => {
+      if (t - this.lastCancelSfx < 0.04) return;
+      this.lastCancelSfx = t;
+      this.noiseBurst(t, dest, 'highpass', 4800, 0.8, 0.06, 0.001, 0.05);
+      this.noiseBurst(t, dest, 'bandpass', 2300, 3.0, 0.04, 0.001, 0.035);
+    });
+  }
+
+  /** Dissonance zones appear on the floor: a low breath of noise rising under the bar line. */
+  sfxHazardArm(): void {
+    this.sfx((dest, t) => {
+      this.noiseBurst(t, dest, 'bandpass', 180, 1.4, 0.07, 0.02, 0.34, 420);
+    });
+  }
+
+  /** The zones go off, one cycle later on the downbeat: a dull blast. */
+  sfxHazard(): void {
+    this.sfx((dest, t) => {
+      this.tone({ freq: 110, endFreq: 46, sweepSec: 0.16, t, atk: 0.002, dec: 0.26, gain: 0.22, dest });
+      this.noiseBurst(t, dest, 'lowpass', 900, 0.8, 0.12, 0.002, 0.2, 200);
+    });
+  }
+
+  /** A Jammer breaks and the nodes it muted ring free: two bright notes up the scale. */
+  sfxJamClear(): void {
+    this.sfx((dest, t) => {
+      this.tone({ type: 'triangle', freq: 880.0, t, atk: 0.002, dec: 0.2, gain: 0.07, dest });
+      this.tone({ type: 'triangle', freq: 1174.66, t: t + 0.06, atk: 0.002, dec: 0.3, gain: 0.08, dest });
+      this.tone({ freq: 2349.32, t: t + 0.06, atk: 0.002, dec: 0.16, gain: 0.025, dest });
     });
   }
 

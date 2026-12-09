@@ -1,5 +1,6 @@
 import * as THREE from 'three';
-import { ARENA, BALANCE, COLORS, ENEMY_SPECS, MAX_ENEMIES, SIPHON, type EnemyKind, type EnemyShape } from '../config';
+import { ARENA, BALANCE, COLORS, ENEMY_SPECS, MAX_ENEMIES, type EnemyKind, type EnemyShape } from '../config';
+import { decayKnockStress, holdsHere } from '../sim/rules';
 
 export interface Enemy {
   active: boolean;
@@ -21,6 +22,11 @@ export interface Enemy {
   scatter: number;
   /** Outward knockback speed, decays quickly. */
   knock: number;
+  /** How braced it is against the heart's waves: each push adds one, and it fades (sim/rules.ts). */
+  knockStress: number;
+  /** A kind that shoots: downbeats until its next bolt, and whether it has warned for it. */
+  shotLeft: number;
+  shotTold: boolean;
   /** Seconds of slow left (orbit C's splash). */
   slow: number;
   /** Fraction of non-piercing damage it shrugs off right now (starts at its kind's value). */
@@ -162,14 +168,35 @@ function shapeGeometry(shape: EnemyShape): THREE.BufferGeometry {
       return new THREE.OctahedronGeometry(1, 0).scale(0.46, 1.7, 0.46);
     case 'gem':
       return new THREE.OctahedronGeometry(1, 0).scale(1.25, 0.5, 1.25);
+    case 'spire':
+      // A four-sided tower.
+      return new THREE.ConeGeometry(0.62, 2.3, 4);
+    case 'hourglass':
+      return hourglassGeometry();
     default:
       return new THREE.OctahedronGeometry(1, 0);
   }
 }
 
+/** Two five-sided cones meeting at their tips. */
+function hourglassGeometry(): THREE.BufferGeometry {
+  const lower = new THREE.ConeGeometry(0.85, 1.05, 5).translate(0, -0.525, 0).toNonIndexed();
+  const upper = new THREE.ConeGeometry(0.85, 1.05, 5).rotateX(Math.PI).translate(0, 0.525, 0).toNonIndexed();
+  const a = lower.attributes.position.array;
+  const b = upper.attributes.position.array;
+  const pos = new Float32Array(a.length + b.length);
+  pos.set(a, 0);
+  pos.set(b, a.length);
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  lower.dispose();
+  upper.dispose();
+  return geo;
+}
+
 /** Solids that stand on their axis instead of tumbling: their outline is what tells them apart. */
 function upright(shape: EnemyShape): boolean {
-  return shape === 'shard' || shape === 'gem';
+  return shape === 'shard' || shape === 'gem' || shape === 'spire' || shape === 'hourglass';
 }
 
 interface Batch {
@@ -242,6 +269,9 @@ export class EnemyField {
         drift: 0,
         scatter: 0,
         knock: 0,
+        knockStress: 0,
+        shotLeft: 0,
+        shotTold: false,
         slow: 0,
         armor: 0,
         lent: 0,
@@ -332,12 +362,15 @@ export class EnemyField {
     e.drift = steady ? 0 : (Math.random() - 0.5) * (spec.size < 0.25 ? 0.2 : 0.09);
     e.scatter = 0;
     e.knock = 0;
+    e.knockStress = 0;
+    e.shotLeft = spec.shoot;
+    e.shotTold = false;
     e.slow = 0;
     e.armor = spec.armor;
     e.lent = 0;
     e.breakSec = 0;
     e.breakFactor = 1;
-    e.holdR = spec.hold > 0 ? SIPHON.holdMin + Math.random() * (SIPHON.holdMax - SIPHON.holdMin) : 0;
+    e.holdR = spec.hold > 0 ? spec.holdMin + Math.random() * (spec.holdMax - spec.holdMin) : 0;
     e.holdLeft = spec.hold;
     e.flash = 0;
     e.sparkAge = -1;
@@ -387,6 +420,7 @@ export class EnemyField {
   step(dt: number, onReach: (e: Enemy) => void): void {
     const knockDecay = Math.exp(-dt * 4.2);
     const scatterDecay = Math.exp(-dt * 2.6);
+    const stressLeft = decayKnockStress(1, dt);
     const rim = BALANCE.spawnRadius + 0.7;
     const rushFrom = ARENA.radius - 3.6;
     for (const e of this.list) {
@@ -405,12 +439,13 @@ export class EnemyField {
       const rush = Math.min(1, Math.max(0, (e.r - rushFrom) / 3.6));
       let approach = e.speed * (1 + 1.3 * rush * rush) * pace;
       // A kind that holds its distance stands there until its time is up, then comes on like the rest.
-      if (e.holdLeft > 0 && e.r <= e.holdR) {
+      if (e.holdLeft > 0 && holdsHere(e.r, e.holdR, Math.hypot(e.pos.x, e.pos.z))) {
         e.holdLeft -= dt;
         approach = 0;
       }
       e.r = Math.max(0, e.r - (approach - e.knock) * dt);
       e.knock *= knockDecay;
+      e.knockStress *= stressLeft;
       e.theta += (e.drift * pace + e.scatter) * dt;
       e.scatter *= scatterDecay;
       e.spin += e.spinSpeed * pace * dt;

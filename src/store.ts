@@ -1,7 +1,7 @@
 import { create } from 'zustand';
-import { BALANCE, INITIAL_VOICES, PRESETS, type VoiceCfg } from './game/config';
+import { BALANCE, FREE_PRESET, INITIAL_VOICES, PRESETS, type VoiceCfg } from './game/config';
 import type { CardDef } from './game/sim/cards';
-import type { Judgement } from './game/sim/rules';
+import { clampFreeBeats, type Judgement } from './game/sim/rules';
 
 export type { Judgement };
 
@@ -67,8 +67,14 @@ export interface GameStore {
   picksTotal: number;
   /** Redraws of the cards left (one per stage). */
   rerolls: number;
-  /** The opening rhythm chosen on the title screen: an index into PRESETS. */
+  /** The opening rhythm chosen on the title screen: an index into PRESETS, or FREE_PRESET once the game has been cleared. */
   preset: number;
+  /** Every stage has been cleared at least once: Free is on offer. */
+  cleared: boolean;
+  /** Free mode: beats of orbits A / B / C (0 = that orbit is silent). */
+  freeBeats: number[];
+  /** The run in progress (or just ended) opened in Free mode: it does not count toward the best score. */
+  freeRun: boolean;
   /** Milliseconds taken off every press before it is judged (audio latency), -100 … 100. */
   audioOffsetMs: number;
   /** The finished run, for the result screen. Null while one is in progress. */
@@ -88,6 +94,8 @@ const BEST_KEY = 'polyrhythm-bastion.best';
 const BEST_STREAK_KEY = 'polyrhythm-bastion.best-streak';
 const PRESET_KEY = 'polyrhythm-bastion.preset';
 const AUDIO_OFFSET_KEY = 'polyrhythm-bastion.audio-offset-ms';
+const CLEARED_KEY = 'polyrhythm-bastion.cleared';
+const FREE_KEY = 'polyrhythm-bastion.free';
 
 function loadNumber(key: string): number {
   try {
@@ -142,6 +150,37 @@ export function saveAudioOffset(ms: number): void {
   saveInt(AUDIO_OFFSET_KEY, ms);
 }
 
+export function saveCleared(): void {
+  saveInt(CLEARED_KEY, 1);
+}
+
+export function saveFreeBeats(beats: readonly number[]): void {
+  try {
+    window.localStorage.setItem(FREE_KEY, beats.join(','));
+  } catch {
+    /* storage unavailable: the choice just will not persist */
+  }
+}
+
+/** Free mode's beats from storage; anything missing or unreadable becomes the Standard rhythm's. */
+function loadFreeBeats(): number[] {
+  let parts: number[] = [];
+  try {
+    const raw = window.localStorage.getItem(FREE_KEY);
+    if (raw) parts = raw.split(',').map((p) => (p.trim() === '' ? Number.NaN : Number(p)));
+  } catch {
+    /* fall through to the defaults */
+  }
+  return PRESETS[0].beats.map((d, i) => clampFreeBeats(i, parts[i] ?? d));
+}
+
+/**
+ * DEV only: `?free` in the address opens Free mode, already chosen, without clearing the game first.
+ * Nothing is written to storage: without the parameter the page is back to what has really been earned.
+ */
+const devFree = import.meta.env.DEV && typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('free');
+const wasCleared = devFree || loadInt(CLEARED_KEY, 0, 1, 0) === 1;
+
 export const useGameStore = create<GameStore>(() => ({
   phase: 'title',
   paused: false,
@@ -164,7 +203,10 @@ export const useGameStore = create<GameStore>(() => ({
   picksLeft: 0,
   picksTotal: 0,
   rerolls: 0,
-  preset: loadInt(PRESET_KEY, 0, PRESETS.length - 1, 0),
+  preset: devFree ? FREE_PRESET : loadInt(PRESET_KEY, 0, wasCleared ? FREE_PRESET : PRESETS.length - 1, 0),
+  cleared: wasCleared,
+  freeBeats: loadFreeBeats(),
+  freeRun: false,
   audioOffsetMs: loadInt(AUDIO_OFFSET_KEY, -100, 100, 0),
   summary: null,
   hintId: 0,

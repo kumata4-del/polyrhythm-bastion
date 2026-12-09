@@ -537,8 +537,8 @@ describe('armour', () => {
   it('a Siphon lends less than a Bastion owns, and only enemies with a hold or an aura in their spec stall or lend', () => {
     expect(SIPHON.armor).toBeGreaterThan(0);
     expect(SIPHON.armor).toBeLessThan(ENEMY_SPECS[KIND.bastion].armor + 1e-9);
-    expect(SIPHON.holdMin).toBeLessThanOrEqual(SIPHON.holdMax);
-    expect(SIPHON.holdMin).toBeGreaterThan(BALANCE.coreRadius);
+    expect(ENEMY_SPECS[KIND.siphon].holdMin).toBeLessThanOrEqual(ENEMY_SPECS[KIND.siphon].holdMax);
+    expect(ENEMY_SPECS[KIND.siphon].holdMin).toBeGreaterThan(BALANCE.coreRadius);
     for (const spec of ENEMY_SPECS) {
       expect(spec.stride).toBeGreaterThanOrEqual(0);
       expect(spec.hold).toBeGreaterThanOrEqual(0);
