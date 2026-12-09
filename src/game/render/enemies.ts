@@ -4,6 +4,8 @@ import { decayKnockStress, holdsHere } from '../sim/rules';
 
 export interface Enemy {
   active: boolean;
+  /** Index inside `EnemyField.active` (-1 while inactive), for O(1) swap-remove. */
+  activeIdx: number;
   /** Unique per spawn; pooled slots are reused, ids are not. */
   uid: number;
   kind: EnemyKind;
@@ -214,8 +216,16 @@ interface Batch {
  */
 export class EnemyField {
   readonly group = new THREE.Group();
-  readonly list: Enemy[] = [];
+  /** Dense list of currently live enemies (length === activeCount). Zero wasted pool scans. */
+  readonly active: Enemy[] = [];
   activeCount = 0;
+  /** Live counts by tactical role, for O(1) early-outs in per-frame / bar-line passes. */
+  siphonCount = 0;
+  jammerCount = 0;
+  shooterCount = 0;
+  striderCount = 0;
+
+  private readonly free: Enemy[] = [];
 
   /** One body batch per kind. */
   private readonly batches: Batch[] = [];
@@ -256,8 +266,9 @@ export class EnemyField {
     );
 
     for (let i = 0; i < MAX_ENEMIES; i++) {
-      this.list.push({
+      this.free.push({
         active: false,
+        activeIdx: -1,
         uid: 0,
         kind: 0,
         r: 0,
@@ -340,17 +351,13 @@ export class EnemyField {
    * @param hpMult multiplies the kind's base HP (the caller decides whether the wave multiplier applies)
    */
   spawn(kind: EnemyKind, x: number, z: number, hpMult: number, speedMult: number): Enemy | null {
-    let e: Enemy | null = null;
-    for (const cand of this.list) {
-      if (!cand.active) {
-        e = cand;
-        break;
-      }
-    }
+    const e = this.free.pop();
     if (!e) return null;
     const spec = ENEMY_SPECS[kind];
     const steady = spec.boss || spec.shape === 'tetra';
     e.active = true;
+    e.activeIdx = this.active.length;
+    this.active.push(e);
     e.uid = this.nextUid++;
     e.kind = kind;
     e.pos.set(x, 0, z);
@@ -381,19 +388,50 @@ export class EnemyField {
     if (upright(spec.shape)) e.axis.copy(UP);
     else e.axis.set(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).normalize();
     this.place(e);
-    this.activeCount++;
+    this.activeCount = this.active.length;
+    if (spec.aura > 0) this.siphonCount++;
+    if (spec.jam > 0) this.jammerCount++;
+    if (spec.shoot > 0) this.shooterCount++;
+    if (spec.stride > 0) this.striderCount++;
     return e;
   }
 
   release(e: Enemy): void {
     if (!e.active) return;
+    const idx = e.activeIdx;
+    const lastIdx = this.active.length - 1;
+    if (idx >= 0 && idx <= lastIdx) {
+      if (idx !== lastIdx) {
+        const moved = this.active[lastIdx];
+        this.active[idx] = moved;
+        moved.activeIdx = idx;
+      }
+      this.active.length = lastIdx;
+    }
     e.active = false;
-    this.activeCount--;
+    e.activeIdx = -1;
+    this.free.push(e);
+    this.activeCount = this.active.length;
+    const spec = ENEMY_SPECS[e.kind];
+    if (spec.aura > 0) this.siphonCount--;
+    if (spec.jam > 0) this.jammerCount--;
+    if (spec.shoot > 0) this.shooterCount--;
+    if (spec.stride > 0) this.striderCount--;
   }
 
   clear(): void {
-    for (const e of this.list) e.active = false;
+    for (let i = 0; i < this.active.length; i++) {
+      const e = this.active[i];
+      e.active = false;
+      e.activeIdx = -1;
+      this.free.push(e);
+    }
+    this.active.length = 0;
     this.activeCount = 0;
+    this.siphonCount = 0;
+    this.jammerCount = 0;
+    this.shooterCount = 0;
+    this.striderCount = 0;
   }
 
   /** Refresh r / theta from the world position and where the heart is now. */
@@ -418,13 +456,20 @@ export class EnemyField {
 
   /** Advance every enemy toward the heart; `onReach` fires for those that touch it. */
   step(dt: number, onReach: (e: Enemy) => void): void {
+    const active = this.active;
+    if (active.length === 0) return;
     const knockDecay = Math.exp(-dt * 4.2);
     const scatterDecay = Math.exp(-dt * 2.6);
     const stressLeft = decayKnockStress(1, dt);
     const rim = BALANCE.spawnRadius + 0.7;
+    const rim2 = rim * rim;
     const rushFrom = ARENA.radius - 3.6;
-    for (const e of this.list) {
-      if (!e.active) continue;
+    for (let i = active.length - 1; i >= 0; i--) {
+      if (i >= active.length) {
+        i = active.length;
+        continue;
+      }
+      const e = active[i];
       const spec = ENEMY_SPECS[e.kind];
       e.age += dt;
       this.polar(e);
@@ -451,30 +496,16 @@ export class EnemyField {
       e.spin += e.spinSpeed * pace * dt;
       this.place(e);
       // Knockback never throws anything out of the arena.
-      const wr = Math.hypot(e.pos.x, e.pos.z);
-      if (wr > rim) {
-        e.pos.x *= rim / wr;
-        e.pos.z *= rim / wr;
+      const wr2 = e.pos.x * e.pos.x + e.pos.z * e.pos.z;
+      if (wr2 > rim2) {
+        const k = rim / Math.sqrt(wr2);
+        e.pos.x *= k;
+        e.pos.z *= k;
         this.polar(e);
       }
       // A boss still recoiling from its last strike cannot strike again.
       if (e.r <= BALANCE.coreRadius + (spec.boss ? spec.size * 0.5 : 0) && !(spec.boss && e.knock > 1)) onReach(e);
     }
-  }
-
-  /** Nearest active enemy to `from` within `range`, or null. */
-  nearest(from: THREE.Vector3, range: number): Enemy | null {
-    let best: Enemy | null = null;
-    let bestD = range * range;
-    for (const e of this.list) {
-      if (!e.active) continue;
-      const d = e.pos.distanceToSquared(from);
-      if (d < bestD) {
-        bestD = d;
-        best = e;
-      }
-    }
-    return best;
   }
 
   private write(b: Batch, e: Enemy, scale: number, wound: number, dim = 0): void {
@@ -491,34 +522,38 @@ export class EnemyField {
   /** Decay hit flashes and write the instance buffers. */
   sync(dt: number, animTime: number): void {
     this.time.value = animTime;
-    for (const b of this.allBatches) b.count = 0;
-    const flashDecay = Math.exp(-dt * 9);
+    for (let i = 0; i < this.allBatches.length; i++) this.allBatches[i].count = 0;
+    const active = this.active;
+    if (active.length > 0) {
+      const flashDecay = Math.exp(-dt * 9);
+      for (let i = 0; i < active.length; i++) {
+        const e = active[i];
+        const spec = ENEMY_SPECS[e.kind];
+        e.flash *= flashDecay;
+        const grow = Math.min(1, e.age / 0.45);
+        const inv = 1 - grow;
+        const scale = spec.size * (1 - inv * inv * inv) * (1 + e.flash * 0.28);
+        const wound = 1 - e.hp / e.maxHp;
+        this.q.setFromAxisAngle(e.axis, e.spin);
+        this.write(this.batches[e.kind], e, scale, wound);
 
-    for (const e of this.list) {
-      if (!e.active) continue;
-      e.flash *= flashDecay;
-      const grow = Math.min(1, e.age / 0.45);
-      const scale = ENEMY_SPECS[e.kind].size * (1 - Math.pow(1 - grow, 3)) * (1 + e.flash * 0.28);
-      const wound = 1 - e.hp / e.maxHp;
-      this.q.setFromAxisAngle(e.axis, e.spin);
-      this.write(this.batches[e.kind], e, scale, wound);
-
-      const spec = ENEMY_SPECS[e.kind];
-      if (e.armor > 0 || e.lent > 0) {
-        // The band turns on its own axis, slower, so it reads as a separate shell.
-        this.q2.setFromAxisAngle(UP, e.spin * 0.6);
-        this.q.multiply(this.q2);
-        // Cut by Cadence Break it shrinks and goes dark for as long as the cut lasts; a lent band sits a little tighter than a kind's own.
-        const cut = e.breakSec > 0 ? 1 - e.breakFactor : 0;
-        this.write(this.armorRing, e, scale * (e.armor > 0 ? 1 : 0.86) * (1 - 0.3 * cut), wound, cut);
-      }
-      if (spec.cage) {
-        this.q.setFromAxisAngle(e.axis, -e.spin * 1.7);
-        this.write(this.bossCage, e, scale * (1 + 0.04 * Math.sin(animTime * 3.1)), wound);
+        if (e.armor > 0 || e.lent > 0) {
+          // The band turns on its own axis, slower, so it reads as a separate shell.
+          this.q2.setFromAxisAngle(UP, e.spin * 0.6);
+          this.q.multiply(this.q2);
+          // Cut by Cadence Break it shrinks and goes dark for as long as the cut lasts; a lent band sits a little tighter than a kind's own.
+          const cut = e.breakSec > 0 ? 1 - e.breakFactor : 0;
+          this.write(this.armorRing, e, scale * (e.armor > 0 ? 1 : 0.86) * (1 - 0.3 * cut), wound, cut);
+        }
+        if (spec.cage) {
+          this.q.setFromAxisAngle(e.axis, -e.spin * 1.7);
+          this.write(this.bossCage, e, scale * (1 + 0.04 * Math.sin(animTime * 3.1)), wound);
+        }
       }
     }
 
-    for (const b of this.allBatches) {
+    for (let i = 0; i < this.allBatches.length; i++) {
+      const b = this.allBatches[i];
       b.mesh.count = b.count;
       if (b.count > 0) {
         b.mesh.instanceMatrix.needsUpdate = true;

@@ -215,6 +215,7 @@ export class ResonanceNodes {
         node.herald = 0;
       }
     }
+    this.group.updateMatrixWorld(true);
   }
 
   /** Node `index` was just crossed (or struck by a JUST pulse: pass a bigger `amount`). */
@@ -227,7 +228,6 @@ export class ResonanceNodes {
   nodeWorld(index: number, out: THREE.Vector3): THREE.Vector3 | null {
     const node = this.nodes[index];
     if (!node || index >= this.count) return null;
-    this.group.updateWorldMatrix(true, false);
     out.copy(node.holder.position);
     out.y += NODE_Y;
     return this.group.localToWorld(out);

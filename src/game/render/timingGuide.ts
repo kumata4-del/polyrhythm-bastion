@@ -19,7 +19,6 @@ export class TimingGuide {
 
   private readonly radius = new Float32Array(MAX);
   private readonly intensity = new Float32Array(MAX);
-  private readonly times = new Float32Array(MAX);
   private land = 0;
   private shown = 0;
   /** Time-to-crossing of the nearest upcoming ring last frame, to notice a landing. */
@@ -132,7 +131,6 @@ export class TimingGuide {
     for (; count < MAX; k++) {
       const lead = (k - x) * gapSec;
       if (lead > G.leadSec) break;
-      this.times[count] = lead;
       this.radius[count] = G.targetRadius + lead * unitsPerSec;
       if (lead >= 0) {
         // Fades in at the outer edge and firms up as it closes.

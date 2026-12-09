@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { RING_SPECS, TWO_PI } from '../config';
+import { disposeTree } from './ribbon';
 
 /** Deterministic Park–Miller generator so the sky is identical every load. */
 function lcg(seed: number): () => number {
@@ -21,7 +22,7 @@ export class Environment {
   private readonly sky = { uTime: { value: 0 }, uEnergy: { value: 0 }, uHurt: { value: 0 } };
   private readonly star = { uTime: { value: 0 }, uPixelRatio: { value: 1 } };
   private readonly dust = { uTime: { value: 0 }, uPixelRatio: { value: 1 } };
-  private readonly floor = { uTime: { value: 0 }, uEnergy: { value: 0 }, uThreat: { value: 0 } };
+  private readonly floor = { uEnergy: { value: 0 } };
   readonly heartLight: THREE.PointLight;
 
   constructor() {
@@ -275,9 +276,7 @@ export class Environment {
           gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
         }`,
       fragmentShader: /* glsl */ `
-        uniform float uTime;
         uniform float uEnergy;
-        uniform float uThreat;
         varying vec2 vLocal;
         void main() {
           float r = length(vLocal);
@@ -323,7 +322,7 @@ export class Environment {
     this.heartLight.position.set(x, 0, z);
   }
 
-  update(animTime: number, energy: number, hurt: number, threat: number, pixelRatio: number): void {
+  update(animTime: number, energy: number, hurt: number, pixelRatio: number): void {
     this.sky.uTime.value = animTime;
     this.sky.uEnergy.value = energy;
     this.sky.uHurt.value = hurt;
@@ -331,8 +330,10 @@ export class Environment {
     this.star.uPixelRatio.value = pixelRatio;
     this.dust.uTime.value = animTime;
     this.dust.uPixelRatio.value = pixelRatio;
-    this.floor.uTime.value = animTime;
     this.floor.uEnergy.value = energy;
-    this.floor.uThreat.value = threat;
+  }
+
+  dispose(): void {
+    disposeTree(this.group);
   }
 }

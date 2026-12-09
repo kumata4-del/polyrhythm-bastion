@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { COLORS } from '../config';
 import { withLegacyACES } from './legacyTonemap';
+import { disposeTree } from './ribbon';
 
 const HEART_VERT = /* glsl */ `
 varying vec3 vNormalView;
@@ -13,20 +14,6 @@ void main() {
   vViewDir = normalize(-mvPos.xyz);
   gl_Position = projectionMatrix * mvPos;
 }`;
-
-function heartUniforms(accent: THREE.Color) {
-  return {
-    uTime: { value: 0 },
-    uPulse: { value: 0 },
-    uCoincidence: { value: 0 },
-    uSurge: { value: 0 },
-    uHurt: { value: 0 },
-    uHealth: { value: 1 },
-    uResonance: { value: 0 },
-    uMend: { value: 0 },
-    uAccentColor: { value: accent.clone() },
-  };
-}
 
 /**
  * "Heart of the Beat": sculpted indigo-gold core, fresnel shell, halo and two
@@ -53,8 +40,17 @@ export class Heart {
   readonly targetAccent = new THREE.Color(COLORS.goldWarm);
 
   private readonly accent = new THREE.Color(COLORS.goldWarm);
-  private readonly coreU = heartUniforms(this.accent);
-  private readonly shellU = heartUniforms(this.accent);
+  private readonly uniforms = {
+    uTime: { value: 0 },
+    uPulse: { value: 0 },
+    uCoincidence: { value: 0 },
+    uSurge: { value: 0 },
+    uHurt: { value: 0 },
+    uHealth: { value: 1 },
+    uResonance: { value: 0 },
+    uMend: { value: 0 },
+    uAccentColor: { value: new THREE.Color(COLORS.goldWarm) },
+  };
   private readonly coreMesh: THREE.Mesh;
   private readonly shellMesh: THREE.Mesh;
   private readonly halo: THREE.Sprite;
@@ -72,7 +68,7 @@ export class Heart {
     this.coreMesh = new THREE.Mesh(
       new THREE.SphereGeometry(0.44, 40, 40),
       new THREE.ShaderMaterial({
-        uniforms: this.coreU,
+        uniforms: this.uniforms,
         vertexShader: HEART_VERT,
         fragmentShader: /* glsl */ `
           uniform float uTime;
@@ -122,7 +118,7 @@ export class Heart {
     this.shellMesh = new THREE.Mesh(
       new THREE.SphereGeometry(0.74, 36, 36),
       new THREE.ShaderMaterial({
-        uniforms: this.shellU,
+        uniforms: this.uniforms,
         transparent: true,
         depthWrite: false,
         blending: THREE.AdditiveBlending,
@@ -229,17 +225,16 @@ export class Heart {
     this.coreMesh.scale.setScalar(coreScale);
     this.shellMesh.scale.setScalar(shellScale);
 
-    for (const u of [this.coreU, this.shellU]) {
-      u.uTime.value = animTime;
-      u.uPulse.value = this.pulse;
-      u.uCoincidence.value = this.coincidence;
-      u.uSurge.value = this.surge;
-      u.uHurt.value = this.hurt;
-      u.uHealth.value = health;
-      u.uResonance.value = res;
-      u.uMend.value = mend;
-      u.uAccentColor.value.copy(this.accent);
-    }
+    const u = this.uniforms;
+    u.uTime.value = animTime;
+    u.uPulse.value = this.pulse;
+    u.uCoincidence.value = this.coincidence;
+    u.uSurge.value = this.surge;
+    u.uHurt.value = this.hurt;
+    u.uHealth.value = health;
+    u.uResonance.value = res;
+    u.uMend.value = mend;
+    u.uAccentColor.value.copy(this.accent);
 
     const hScale = Math.min(2.9, 2.15 + this.pulse * 0.4 + this.coincidence * 0.4 + this.surge * 0.5 + res * 0.2 + mend * 0.75);
     this.halo.scale.set(hScale, hScale, 1);
@@ -270,5 +265,9 @@ export class Heart {
     this.resShown = 0;
     this.mend = 0;
     this.targetAccent.setHex(COLORS.goldWarm);
+  }
+
+  dispose(): void {
+    disposeTree(this.group);
   }
 }

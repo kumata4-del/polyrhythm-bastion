@@ -24,18 +24,6 @@ export interface BeatEvent {
   coincidence: number;
 }
 
-export interface NearestBeat {
-  /** Signed seconds to the nearest beat (positive = the beat is still ahead). */
-  delta: number;
-  voice: VoiceIndex;
-  /**
-   * Seconds between the two beats (of any voice) that bracket the queried
-   * time: how much room there is to be early or late before the press belongs
-   * to the neighbouring beat instead. 0 when the time sits exactly on a beat.
-   */
-  gap: number;
-}
-
 export interface NearestResonance {
   /** Signed seconds to the nearest resonance node crossing (positive = still ahead). */
   delta: number;
@@ -45,13 +33,9 @@ export interface NearestResonance {
   interval: number;
 }
 
-function gcd(a: number, b: number): number {
-  while (b !== 0) {
-    const t = a % b;
-    a = b;
-    b = t;
-  }
-  return a;
+function compareBeats(a: BeatEvent, b: BeatEvent): number {
+  const d = a.time - b.time;
+  return Math.abs(d) > 1e-9 ? d : a.voice - b.voice;
 }
 
 function cloneConfig(cfg: PhaseConfig): PhaseConfig {
@@ -140,58 +124,6 @@ export class PhaseModel {
     if (p <= 0) return 0;
     const frac = p - Math.floor(p);
     return frac >= 1 ? 0 : frac;
-  }
-
-  /** Analytic distance to the nearest beat of any enabled voice. */
-  nearestBeat(t: number): NearestBeat | null {
-    if (!this.started) return null;
-    const cycle = this.config.cycleSec;
-    const phase = this.anchorPhase + (t - this.anchorTime) / cycle;
-    let best: NearestBeat | null = null;
-    // Latest beat at or before t, earliest beat at or after t, over every voice.
-    let behind = Infinity;
-    let ahead = Infinity;
-    for (let i = 0; i < VOICE_COUNT; i++) {
-      const v = this.config.voices[i];
-      if (!v.enabled) continue;
-      const x = phase * v.n;
-      const k = Math.max(0, Math.round(x));
-      const delta = ((k - x) / v.n) * cycle;
-      if (!best || Math.abs(delta) < Math.abs(best.delta)) {
-        best = { delta, voice: i as VoiceIndex, gap: 0 };
-      }
-      const beatSec = cycle / v.n;
-      behind = Math.min(behind, (x - Math.floor(x + 1e-9)) * beatSec);
-      ahead = Math.min(ahead, (Math.ceil(x - 1e-9) - x) * beatSec);
-    }
-    if (best) best.gap = Math.max(0, behind) + Math.max(0, ahead);
-    return best;
-  }
-
-  /**
-   * Signed seconds to the nearest instant at which two or more enabled voices
-   * strike together (positive = still ahead), or null with fewer than two
-   * voices. Voices dividing the cycle into n_i and n_j beats meet gcd(n_i, n_j)
-   * times per cycle, evenly spaced.
-   */
-  nearestCoincidence(t: number): number | null {
-    if (!this.started) return null;
-    const cycle = this.config.cycleSec;
-    const phase = this.anchorPhase + (t - this.anchorTime) / cycle;
-    const voices = this.config.voices;
-    let best: number | null = null;
-    for (let i = 0; i < VOICE_COUNT; i++) {
-      if (!voices[i].enabled) continue;
-      for (let j = i + 1; j < VOICE_COUNT; j++) {
-        if (!voices[j].enabled) continue;
-        const g = gcd(voices[i].n, voices[j].n);
-        const x = phase * g;
-        const k = Math.max(0, Math.round(x));
-        const delta = ((k - x) / g) * cycle;
-        if (best === null || Math.abs(delta) < Math.abs(best)) best = delta;
-      }
-    }
-    return best;
   }
 
   getResonance(): number {
@@ -328,12 +260,7 @@ export class PhaseModel {
       }
     }
 
-    if (pending.length > 1) {
-      pending.sort((a, b) => {
-        const d = a.time - b.time;
-        return Math.abs(d) > 1e-9 ? d : a.voice - b.voice;
-      });
-    }
+    if (pending.length > 1) pending.sort(compareBeats);
     for (let b = 0; b < pending.length; b++) onBeat(pending[b]);
   }
 }

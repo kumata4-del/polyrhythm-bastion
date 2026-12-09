@@ -40,6 +40,7 @@ export class OrbField {
   private readonly alpha = new Float32Array(MAX_ORBS);
   /** The game's own dimming of an orb that is running out (1 = full). */
   private readonly fade = new Float32Array(MAX_ORBS);
+  private liveCount = 0;
   private readonly tmp = new THREE.Color();
 
   constructor() {
@@ -147,6 +148,7 @@ export class OrbField {
     this.radius[i] = radius;
     this.alpha[i] = 0.2;
     this.fade[i] = 1;
+    if (this.state[i] === 0) this.liveCount++;
     this.state[i] = 1;
   }
 
@@ -165,6 +167,10 @@ export class OrbField {
   }
 
   update(dt: number): void {
+    if (this.liveCount === 0) {
+      this.mesh.visible = false;
+      return;
+    }
     const follow = 1 - Math.exp(-dt * TAIL_RATE);
     let n = 0;
     for (let i = 0; i < MAX_ORBS; i++) {
@@ -180,6 +186,7 @@ export class OrbField {
         this.alpha[i] -= dt / FADE_SEC;
         if (this.alpha[i] <= 0) {
           this.state[i] = 0;
+          this.liveCount--;
           continue;
         }
       }
@@ -214,6 +221,7 @@ export class OrbField {
   /** Every orb gone at once (retry, end of a card preview). */
   clear(): void {
     this.state.fill(0);
+    this.liveCount = 0;
     this.geo.instanceCount = 0;
     this.mesh.visible = false;
   }

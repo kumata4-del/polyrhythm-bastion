@@ -260,7 +260,13 @@ export class VoiceRings {
     if (changed) {
       this.rebuildMeridian();
       this.applyResonance();
+      this.syncMatrices();
     }
+  }
+
+  /** Refresh world matrices for the orbits and their nodes once per frame (replaces per-call subtree traversals). */
+  syncMatrices(): void {
+    this.group.updateMatrixWorld(true);
   }
 
   /**
@@ -549,7 +555,6 @@ export class VoiceRings {
     const layer = this.layers[v];
     const node = layer?.nodes[k];
     if (!layer || !node) return null;
-    this.group.updateMatrixWorld(true);
     out.copy(node.holder.position);
     out.y += node.muzzleY;
     return layer.group.localToWorld(out);

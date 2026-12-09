@@ -117,13 +117,6 @@ export class Telegraph {
     this.mesh.visible = false;
   }
 
-  /** Strongest arc level right now: lets the rest of the scene react to incoming danger. */
-  threat(): number {
-    let m = 0;
-    for (let i = 0; i < MAX; i++) m = Math.max(m, this.level[i]);
-    return m;
-  }
-
   update(dt: number, visible: boolean, animTime: number): void {
     this.shown += ((visible ? 1 : 0) - this.shown) * Math.min(1, dt * 4);
     if (this.shown < 0.004 && !visible) {

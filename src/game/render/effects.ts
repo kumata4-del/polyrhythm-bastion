@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { COLORS, TWO_PI } from '../config';
-import { createRibbon, setRibbonBezier, type Ribbon } from './ribbon';
+import { createRibbon, disposeTree, setRibbonBezier, type Ribbon } from './ribbon';
 
 const SHOCKWAVE_POOL = 30;
 const ARC_POOL = 56;
@@ -15,26 +15,6 @@ interface Vec3Like {
   x: number;
   y: number;
   z: number;
-}
-
-export interface ShockwaveOpts {
-  color?: number;
-  startRadius?: number;
-  endRadius?: number;
-  worldWidth?: number;
-  duration?: number;
-  delay?: number;
-  opacity?: number;
-  position?: Vec3Like;
-  /** World orientation of the plane the ring lies in (defaults to the ground plane). */
-  quaternion?: THREE.Quaternion;
-  /** The ring rides with `origin` (the heart) instead of staying where it was thrown. */
-  follow?: boolean;
-  /**
-   * A wave that strikes: the ring has a hard leading edge and stays bright until it has
-   * reached its full radius, so where it stops — and what it reached — can be read.
-   */
-  sustain?: boolean;
 }
 
 interface Shockwave {
@@ -57,19 +37,6 @@ interface Shockwave {
   maxOpacity: number;
 }
 
-export interface ArcOpts {
-  from: Vec3Like;
-  to: Vec3Like;
-  /** Height of the arch above the straight line. */
-  arch?: number;
-  color?: number;
-  duration?: number;
-  opacity?: number;
-  halfWidth?: number;
-  /** > 0 turns the arc into a flickering lightning bolt. */
-  jitter?: number;
-}
-
 interface Arc {
   ribbon: Ribbon;
   active: boolean;
@@ -82,14 +49,6 @@ interface Arc {
   p0: THREE.Vector3;
   ctrl: THREE.Vector3;
   p1: THREE.Vector3;
-}
-
-export interface DomeOpts {
-  position: Vec3Like;
-  radius: number;
-  color?: number;
-  duration?: number;
-  opacity?: number;
 }
 
 interface Dome {
@@ -121,6 +80,10 @@ const RING_AT = 0.9;
  * spark particles. Everything here is additive, so every opacity is capped
  * below 1 and nothing mixes far toward white: stacked effects must keep their
  * hue instead of burning the middle of the screen out.
+ *
+ * All spawn methods take flat positional arguments (zero per-call option objects),
+ * and particles are kept in a dense swap-removed array so idle frames do zero work
+ * and the GPU only draws live sparks.
  */
 export class Effects {
   readonly group = new THREE.Group();
@@ -130,6 +93,9 @@ export class Effects {
   private readonly shockwaves: Shockwave[] = [];
   private readonly arcs: Arc[] = [];
   private readonly domes: Dome[] = [];
+  private swActive = 0;
+  private arcActive = 0;
+  private domeActive = 0;
   private readonly tmpColor = new THREE.Color();
 
   private readonly pGeo = new THREE.BufferGeometry();
@@ -142,8 +108,18 @@ export class Effects {
   private readonly pAge = new Float32Array(PARTICLE_POOL);
   private readonly pLife = new Float32Array(PARTICLE_POOL);
   private readonly pBase = new Float32Array(PARTICLE_POOL);
+  private pPoints!: THREE.Points;
+  private pPosAttr!: THREE.BufferAttribute;
+  private pColAttr!: THREE.BufferAttribute;
+  private pSizeAttr!: THREE.BufferAttribute;
+  private pAlphaAttr!: THREE.BufferAttribute;
+  /** Number of live particles packed into slots 0 .. pCount - 1. */
+  private pCount = 0;
+  private pColDirty = false;
   private pCursor = 0;
-  private pDirty = false;
+
+  private swQuad!: THREE.PlaneGeometry;
+  private domeGeo!: THREE.SphereGeometry;
 
   constructor() {
     this.group.name = 'effects';
@@ -157,7 +133,7 @@ export class Effects {
   // Razor-crisp shockwave rings (constant world-space filament width)
   // ---------------------------------------------------------------------------
   private buildShockwaves(): void {
-    const quad = new THREE.PlaneGeometry(2, 2);
+    this.swQuad = new THREE.PlaneGeometry(2, 2);
     const vertexShader = /* glsl */ `
       varying vec2 vUv;
       void main() {
@@ -195,7 +171,7 @@ export class Effects {
         uFront: { value: 0 },
       };
       const mesh = new THREE.Mesh(
-        quad,
+        this.swQuad,
         new THREE.ShaderMaterial({
           uniforms,
           transparent: true,
@@ -226,10 +202,27 @@ export class Effects {
     }
   }
 
-  spawnShockwave(o: ShockwaveOpts): void {
+  /**
+   * Spawn a shockwave ring with flat parameters (zero allocation).
+   * Pass `position = null` to spawn at `this.origin` (the heart).
+   */
+  spawnShockwave(
+    color: number,
+    startRadius: number,
+    endRadius: number,
+    worldWidth: number,
+    duration: number,
+    opacity: number,
+    position: Vec3Like | null = null,
+    quaternion: THREE.Quaternion | null = null,
+    delay = 0,
+    follow = false,
+    sustain = false,
+  ): void {
     let slot: Shockwave | null = null;
     let oldest: Shockwave | null = null;
-    for (const s of this.shockwaves) {
+    for (let i = 0; i < SHOCKWAVE_POOL; i++) {
+      const s = this.shockwaves[i];
       if (!s.active) {
         slot = s;
         break;
@@ -239,47 +232,33 @@ export class Effects {
     slot = slot ?? oldest;
     if (!slot) return;
 
+    if (!slot.active) this.swActive++;
     slot.active = true;
     slot.age = 0;
-    slot.delay = o.delay ?? 0;
-    slot.duration = o.duration ?? 0.78;
-    slot.startRadius = o.startRadius ?? 0.48;
-    slot.endRadius = o.endRadius ?? 5.2;
-    slot.worldWidth = o.worldWidth ?? 0.075;
-    slot.maxOpacity = o.opacity ?? 0.6;
-    slot.uniforms.uColor.value.setHex(o.color ?? COLORS.goldWarm);
-    slot.follow = o.follow ?? false;
-    slot.sustain = o.sustain ?? false;
-    slot.uniforms.uFront.value = slot.sustain ? 1 : 0;
-    slot.uniforms.uRingWidth.value = this.ringWidth(slot.worldWidth, slot.startRadius);
+    slot.delay = delay;
+    slot.duration = duration;
+    slot.startRadius = startRadius;
+    slot.endRadius = endRadius;
+    slot.worldWidth = worldWidth;
+    slot.maxOpacity = opacity;
+    slot.uniforms.uColor.value.setHex(color);
+    slot.follow = follow;
+    slot.sustain = sustain;
+    slot.uniforms.uFront.value = sustain ? 1 : 0;
+    slot.uniforms.uRingWidth.value = this.ringWidth(worldWidth, startRadius);
     slot.uniforms.uOpacity.value = 0;
 
-    if (o.position) slot.mesh.position.set(o.position.x, o.position.y, o.position.z);
+    if (position) slot.mesh.position.set(position.x, position.y, position.z);
     else slot.mesh.position.copy(this.origin);
-    if (o.quaternion) slot.mesh.quaternion.copy(o.quaternion).multiply(Q_FLAT);
+    if (quaternion) slot.mesh.quaternion.copy(quaternion).multiply(Q_FLAT);
     else slot.mesh.quaternion.copy(Q_FLAT);
-    slot.mesh.scale.set(slot.startRadius / RING_AT, slot.startRadius / RING_AT, 1);
-    slot.mesh.visible = slot.delay <= 0;
+    slot.mesh.scale.set(startRadius / RING_AT, startRadius / RING_AT, 1);
+    slot.mesh.visible = delay <= 0;
   }
 
   /** Ring width in quad units for a constant width in world units. */
   private ringWidth(worldWidth: number, radius: number): number {
     return Math.max(0.01, Math.min(0.18, (worldWidth * RING_AT) / Math.max(0.35, radius)));
-  }
-
-  /**
-   * World radius of the brightest live ring that rides with the heart (0 when there is none).
-   * Only for checking the picture against the damage wave it stands for.
-   */
-  followRadius(): number {
-    let best = 0;
-    let bestOpacity = 0;
-    for (const sw of this.shockwaves) {
-      if (!sw.active || !sw.follow || !sw.sustain || sw.delay > 0 || sw.maxOpacity < bestOpacity) continue;
-      bestOpacity = sw.maxOpacity;
-      best = sw.mesh.scale.x * RING_AT;
-    }
-    return best;
   }
 
   // ---------------------------------------------------------------------------
@@ -305,10 +284,20 @@ export class Effects {
     }
   }
 
-  spawnArc(o: ArcOpts): void {
+  spawnArc(
+    from: Vec3Like,
+    to: Vec3Like,
+    color: number,
+    duration: number,
+    opacity: number,
+    halfWidth: number,
+    arch = 0.5,
+    jitter = 0,
+  ): void {
     let slot: Arc | null = null;
     let oldest: Arc | null = null;
-    for (const a of this.arcs) {
+    for (let i = 0; i < ARC_POOL; i++) {
+      const a = this.arcs[i];
       if (!a.active) {
         slot = a;
         break;
@@ -318,21 +307,22 @@ export class Effects {
     slot = slot ?? oldest;
     if (!slot) return;
 
-    slot.p0.set(o.from.x, o.from.y, o.from.z);
-    slot.p1.set(o.to.x, o.to.y, o.to.z);
+    if (!slot.active) this.arcActive++;
+    slot.p0.set(from.x, from.y, from.z);
+    slot.p1.set(to.x, to.y, to.z);
     slot.ctrl.addVectors(slot.p0, slot.p1).multiplyScalar(0.5);
-    slot.ctrl.y += o.arch ?? 0.5;
-    slot.halfWidth = o.halfWidth ?? 0.046;
-    slot.jitter = o.jitter ?? 0;
+    slot.ctrl.y += arch;
+    slot.halfWidth = halfWidth;
+    slot.jitter = jitter;
     slot.jitterClock = 0;
-    setRibbonBezier(slot.ribbon, slot.p0, slot.ctrl, slot.p1, slot.halfWidth, slot.jitter);
+    setRibbonBezier(slot.ribbon, slot.p0, slot.ctrl, slot.p1, halfWidth, jitter);
 
     slot.active = true;
     slot.age = 0;
-    slot.duration = o.duration ?? 0.6;
-    slot.maxOpacity = o.opacity ?? 0.9;
-    slot.ribbon.uniforms.uColor.value.setHex(o.color ?? COLORS.coincidence);
-    slot.ribbon.uniforms.uOpacity.value = slot.maxOpacity;
+    slot.duration = duration;
+    slot.maxOpacity = opacity;
+    slot.ribbon.uniforms.uColor.value.setHex(color);
+    slot.ribbon.uniforms.uOpacity.value = opacity;
     slot.ribbon.mesh.visible = true;
   }
 
@@ -340,7 +330,7 @@ export class Effects {
   // Domes: a thin shell swelling out of the floor (orbit C's gravity wave)
   // ---------------------------------------------------------------------------
   private buildDomes(): void {
-    const geo = new THREE.SphereGeometry(1, 36, 12, 0, TWO_PI, 0, Math.PI / 2);
+    this.domeGeo = new THREE.SphereGeometry(1, 36, 12, 0, TWO_PI, 0, Math.PI / 2);
     for (let i = 0; i < DOME_POOL; i++) {
       const uniforms = {
         uColor: { value: new THREE.Color(COLORS.goldWarm) },
@@ -348,7 +338,7 @@ export class Effects {
         uTime: { value: 0 },
       };
       const mesh = new THREE.Mesh(
-        geo,
+        this.domeGeo,
         new THREE.ShaderMaterial({
           uniforms,
           transparent: true,
@@ -392,10 +382,11 @@ export class Effects {
     }
   }
 
-  spawnDome(o: DomeOpts): void {
+  spawnDome(position: Vec3Like, radius: number, color: number, duration: number, opacity: number): void {
     let slot: Dome | null = null;
     let oldest: Dome | null = null;
-    for (const d of this.domes) {
+    for (let i = 0; i < DOME_POOL; i++) {
+      const d = this.domes[i];
       if (!d.active) {
         slot = d;
         break;
@@ -404,26 +395,32 @@ export class Effects {
     }
     slot = slot ?? oldest;
     if (!slot) return;
+    if (!slot.active) this.domeActive++;
     slot.active = true;
     slot.age = 0;
-    slot.duration = o.duration ?? 0.55;
-    slot.radius = o.radius;
-    slot.maxOpacity = o.opacity ?? 0.6;
-    slot.uniforms.uColor.value.setHex(o.color ?? COLORS.goldWarm);
-    slot.uniforms.uOpacity.value = slot.maxOpacity;
-    slot.mesh.position.set(o.position.x, o.position.y, o.position.z);
-    slot.mesh.scale.setScalar(o.radius * 0.3);
+    slot.duration = duration;
+    slot.radius = radius;
+    slot.maxOpacity = opacity;
+    slot.uniforms.uColor.value.setHex(color);
+    slot.uniforms.uOpacity.value = opacity;
+    slot.mesh.position.set(position.x, position.y, position.z);
+    slot.mesh.scale.setScalar(radius * 0.3);
     slot.mesh.visible = true;
   }
 
   // ---------------------------------------------------------------------------
-  // Spark particles
+  // Spark particles (dense swap-removed pool: GPU draws only live sparks)
   // ---------------------------------------------------------------------------
   private buildParticles(): void {
-    this.pGeo.setAttribute('position', new THREE.BufferAttribute(this.pPos, 3));
-    this.pGeo.setAttribute('aColor', new THREE.BufferAttribute(this.pCol, 3));
-    this.pGeo.setAttribute('aSize', new THREE.BufferAttribute(this.pSize, 1));
-    this.pGeo.setAttribute('aAlpha', new THREE.BufferAttribute(this.pAlpha, 1));
+    this.pPosAttr = new THREE.BufferAttribute(this.pPos, 3).setUsage(THREE.DynamicDrawUsage);
+    this.pColAttr = new THREE.BufferAttribute(this.pCol, 3).setUsage(THREE.DynamicDrawUsage);
+    this.pSizeAttr = new THREE.BufferAttribute(this.pSize, 1).setUsage(THREE.DynamicDrawUsage);
+    this.pAlphaAttr = new THREE.BufferAttribute(this.pAlpha, 1).setUsage(THREE.DynamicDrawUsage);
+    this.pGeo.setAttribute('position', this.pPosAttr);
+    this.pGeo.setAttribute('aColor', this.pColAttr);
+    this.pGeo.setAttribute('aSize', this.pSizeAttr);
+    this.pGeo.setAttribute('aAlpha', this.pAlphaAttr);
+    this.pGeo.setDrawRange(0, 0);
 
     const mat = new THREE.ShaderMaterial({
       uniforms: this.pUniforms,
@@ -459,9 +456,10 @@ export class Effects {
           gl_FragColor = vec4(col, clamp((core + glow) * vAlpha, 0.0, 0.7));
         }`,
     });
-    const points = new THREE.Points(this.pGeo, mat);
-    points.frustumCulled = false;
-    this.group.add(points);
+    this.pPoints = new THREE.Points(this.pGeo, mat);
+    this.pPoints.frustumCulled = false;
+    this.pPoints.visible = false;
+    this.group.add(this.pPoints);
   }
 
   /**
@@ -478,33 +476,42 @@ export class Effects {
     drift?: Vec3Like,
   ): void {
     this.tmpColor.setHex(colorHex);
-    const { r, g, b } = this.tmpColor;
+    const r = this.tmpColor.r;
+    const g = this.tmpColor.g;
+    const b = this.tmpColor.b;
     const dx0 = drift ? drift.x * 0.65 : 0;
     const dy0 = drift ? drift.y * 0.65 : 0;
     const dz0 = drift ? drift.z * 0.65 : 0;
+    const span = speedMax - speedMin;
 
     for (let i = 0; i < count; i++) {
-      const idx = this.pCursor;
-      this.pCursor = (idx + 1) % PARTICLE_POOL;
+      let idx: number;
+      if (this.pCount < PARTICLE_POOL) {
+        idx = this.pCount++;
+      } else {
+        idx = this.pCursor;
+        this.pCursor = (idx + 1) % PARTICLE_POOL;
+      }
       const theta = Math.random() * TWO_PI;
-      const phi = Math.acos(2 * Math.random() - 1);
-      const sinPhi = Math.sin(phi);
+      const cosPhi = 2 * Math.random() - 1;
+      const sinPhi = Math.sqrt(Math.max(0, 1 - cosPhi * cosPhi));
       const dx = sinPhi * Math.cos(theta);
-      const dy = Math.cos(phi) * 0.72 + 0.22;
+      const dy = cosPhi * 0.72 + 0.22;
       const dz = sinPhi * Math.sin(theta);
-      const spd = speedMin + Math.random() * (speedMax - speedMin);
+      const spd = speedMin + Math.random() * span;
+      const i3 = idx * 3;
 
-      this.pPos[idx * 3] = origin.x + dx * 0.06;
-      this.pPos[idx * 3 + 1] = origin.y + dy * 0.06;
-      this.pPos[idx * 3 + 2] = origin.z + dz * 0.06;
-      this.pVel[idx * 3] = dx * spd + dx0;
-      this.pVel[idx * 3 + 1] = dy * spd + dy0;
-      this.pVel[idx * 3 + 2] = dz * spd + dz0;
+      this.pPos[i3] = origin.x + dx * 0.06;
+      this.pPos[i3 + 1] = origin.y + dy * 0.06;
+      this.pPos[i3 + 2] = origin.z + dz * 0.06;
+      this.pVel[i3] = dx * spd + dx0;
+      this.pVel[i3 + 1] = dy * spd + dy0;
+      this.pVel[i3 + 2] = dz * spd + dz0;
 
       const whiteMix = Math.random() * 0.12;
-      this.pCol[idx * 3] = r + (1 - r) * whiteMix;
-      this.pCol[idx * 3 + 1] = g + (1 - g) * whiteMix;
-      this.pCol[idx * 3 + 2] = b + (1 - b) * whiteMix;
+      this.pCol[i3] = r + (1 - r) * whiteMix;
+      this.pCol[i3 + 1] = g + (1 - g) * whiteMix;
+      this.pCol[i3 + 2] = b + (1 - b) * whiteMix;
 
       const sz = (2.0 + Math.random() * 2.4) * sizeScale;
       this.pBase[idx] = sz;
@@ -514,119 +521,173 @@ export class Effects {
       this.pAge[idx] = 0;
       this.pLife[idx] = 0.48 + Math.random() * 0.52;
     }
-    this.pDirty = true;
+    this.pColDirty = true;
   }
 
   // ---------------------------------------------------------------------------
   update(dt: number, pixelRatio: number): void {
     this.pUniforms.uPixelRatio.value = pixelRatio;
 
-    for (const sw of this.shockwaves) {
-      if (!sw.active) continue;
-      if (sw.delay > 0) {
-        sw.delay -= dt;
-        if (sw.delay > 0) continue;
-        sw.mesh.visible = true;
-      }
-      sw.age += dt;
-      const prog = sw.age / sw.duration;
-      if (prog >= 1) {
-        sw.active = false;
-        sw.mesh.visible = false;
-        continue;
-      }
-      const rad = sw.startRadius + (sw.endRadius - sw.startRadius) * shockwaveEase(prog);
-      sw.mesh.scale.set(rad / RING_AT, rad / RING_AT, 1);
-      if (sw.follow) sw.mesh.position.copy(this.origin);
-      sw.uniforms.uRingWidth.value = this.ringWidth(sw.worldWidth, rad);
-      // A striking wave holds its light until it has arrived, then goes out where it stopped.
-      sw.uniforms.uOpacity.value = sw.maxOpacity * (sw.sustain ? 1 - Math.pow(prog, 3.5) : Math.pow(1 - prog, 2.0));
-    }
-
-    for (const arc of this.arcs) {
-      if (!arc.active) continue;
-      arc.age += dt;
-      const ap = arc.age / arc.duration;
-      if (ap >= 1) {
-        arc.active = false;
-        arc.ribbon.mesh.visible = false;
-        continue;
-      }
-      if (arc.jitter > 0) {
-        arc.jitterClock += dt;
-        if (arc.jitterClock >= JITTER_INTERVAL) {
-          arc.jitterClock = 0;
-          setRibbonBezier(arc.ribbon, arc.p0, arc.ctrl, arc.p1, arc.halfWidth, arc.jitter);
+    if (this.swActive > 0) {
+      for (let i = 0; i < SHOCKWAVE_POOL; i++) {
+        const sw = this.shockwaves[i];
+        if (!sw.active) continue;
+        if (sw.delay > 0) {
+          sw.delay -= dt;
+          if (sw.delay > 0) continue;
+          sw.mesh.visible = true;
         }
+        sw.age += dt;
+        const prog = sw.age / sw.duration;
+        if (prog >= 1) {
+          sw.active = false;
+          sw.mesh.visible = false;
+          this.swActive--;
+          continue;
+        }
+        const rad = sw.startRadius + (sw.endRadius - sw.startRadius) * shockwaveEase(prog);
+        sw.mesh.scale.set(rad / RING_AT, rad / RING_AT, 1);
+        if (sw.follow) sw.mesh.position.copy(this.origin);
+        sw.uniforms.uRingWidth.value = this.ringWidth(sw.worldWidth, rad);
+        // A striking wave holds its light until it has arrived, then goes out where it stopped.
+        sw.uniforms.uOpacity.value = sw.maxOpacity * (sw.sustain ? 1 - Math.pow(prog, 3.5) : (1 - prog) * (1 - prog));
       }
-      arc.ribbon.uniforms.uOpacity.value = arc.maxOpacity * Math.pow(1 - ap, 1.65);
     }
 
-    for (const dome of this.domes) {
-      if (!dome.active) continue;
-      dome.age += dt;
-      const dp = dome.age / dome.duration;
-      if (dp >= 1) {
-        dome.active = false;
-        dome.mesh.visible = false;
-        continue;
+    if (this.arcActive > 0) {
+      for (let i = 0; i < ARC_POOL; i++) {
+        const arc = this.arcs[i];
+        if (!arc.active) continue;
+        arc.age += dt;
+        const ap = arc.age / arc.duration;
+        if (ap >= 1) {
+          arc.active = false;
+          arc.ribbon.mesh.visible = false;
+          this.arcActive--;
+          continue;
+        }
+        if (arc.jitter > 0) {
+          arc.jitterClock += dt;
+          if (arc.jitterClock >= JITTER_INTERVAL) {
+            arc.jitterClock = 0;
+            setRibbonBezier(arc.ribbon, arc.p0, arc.ctrl, arc.p1, arc.halfWidth, arc.jitter);
+          }
+        }
+        arc.ribbon.uniforms.uOpacity.value = arc.maxOpacity * Math.pow(1 - ap, 1.65);
       }
-      // Swells fast to its full radius, then hangs and thins.
-      const grow = 1 - Math.pow(1 - Math.min(1, dp / 0.45), 3);
-      dome.mesh.scale.setScalar(dome.radius * (0.3 + 0.7 * grow));
-      dome.uniforms.uOpacity.value = dome.maxOpacity * Math.pow(1 - dp, 1.3);
-      dome.uniforms.uTime.value += dt;
     }
 
-    let anyAlive = false;
-    const damping = Math.exp(-dt * 2.1);
-    for (let p = 0; p < PARTICLE_POOL; p++) {
-      if (this.pLife[p] <= 0) continue;
-      this.pAge[p] += dt;
-      const pp = this.pAge[p] / this.pLife[p];
-      if (pp >= 1) {
-        this.pLife[p] = 0;
-        this.pAlpha[p] = 0;
-        this.pDirty = true;
-        continue;
+    if (this.domeActive > 0) {
+      for (let i = 0; i < DOME_POOL; i++) {
+        const dome = this.domes[i];
+        if (!dome.active) continue;
+        dome.age += dt;
+        const dp = dome.age / dome.duration;
+        if (dp >= 1) {
+          dome.active = false;
+          dome.mesh.visible = false;
+          this.domeActive--;
+          continue;
+        }
+        // Swells fast to its full radius, then hangs and thins.
+        const inv = 1 - Math.min(1, dp / 0.45);
+        const grow = 1 - inv * inv * inv;
+        dome.mesh.scale.setScalar(dome.radius * (0.3 + 0.7 * grow));
+        dome.uniforms.uOpacity.value = dome.maxOpacity * Math.pow(1 - dp, 1.3);
+        dome.uniforms.uTime.value += dt;
       }
-      anyAlive = true;
-      const i3 = p * 3;
-      this.pVel[i3] *= damping;
-      this.pVel[i3 + 1] = this.pVel[i3 + 1] * damping + dt * 0.28;
-      this.pVel[i3 + 2] *= damping;
-      this.pPos[i3] += this.pVel[i3] * dt;
-      this.pPos[i3 + 1] += this.pVel[i3 + 1] * dt;
-      this.pPos[i3 + 2] += this.pVel[i3 + 2] * dt;
-      // Fades in over the first tenth of a second (while the cluster spreads), then out over its life.
-      this.pAlpha[p] = 0.75 * Math.pow(1 - pp, 1.45) * Math.min(1, 0.25 + this.pAge[p] * 7.5);
-      this.pSize[p] = this.pBase[p] * (0.48 + 0.62 * (1 - pp));
     }
-    if (anyAlive || this.pDirty) {
-      this.pGeo.attributes.position.needsUpdate = true;
-      this.pGeo.attributes.aColor.needsUpdate = true;
-      this.pGeo.attributes.aSize.needsUpdate = true;
-      this.pGeo.attributes.aAlpha.needsUpdate = true;
-      this.pDirty = false;
+
+    let n = this.pCount;
+    if (n > 0) {
+      const damping = Math.exp(-dt * 2.1);
+      const lift = dt * 0.28;
+      let p = 0;
+      while (p < n) {
+        const age = (this.pAge[p] += dt);
+        const pp = age / this.pLife[p];
+        if (pp >= 1) {
+          // Swap with the last live particle so slots 0 .. n - 1 stay dense.
+          n--;
+          if (p < n) {
+            const dst3 = p * 3;
+            const src3 = n * 3;
+            this.pPos[dst3] = this.pPos[src3];
+            this.pPos[dst3 + 1] = this.pPos[src3 + 1];
+            this.pPos[dst3 + 2] = this.pPos[src3 + 2];
+            this.pVel[dst3] = this.pVel[src3];
+            this.pVel[dst3 + 1] = this.pVel[src3 + 1];
+            this.pVel[dst3 + 2] = this.pVel[src3 + 2];
+            this.pCol[dst3] = this.pCol[src3];
+            this.pCol[dst3 + 1] = this.pCol[src3 + 1];
+            this.pCol[dst3 + 2] = this.pCol[src3 + 2];
+            this.pBase[p] = this.pBase[n];
+            this.pSize[p] = this.pSize[n];
+            this.pAlpha[p] = this.pAlpha[n];
+            this.pAge[p] = this.pAge[n];
+            this.pLife[p] = this.pLife[n];
+            this.pColDirty = true;
+          }
+          continue;
+        }
+        const i3 = p * 3;
+        const vx = this.pVel[i3] * damping;
+        const vy = this.pVel[i3 + 1] * damping + lift;
+        const vz = this.pVel[i3 + 2] * damping;
+        this.pVel[i3] = vx;
+        this.pVel[i3 + 1] = vy;
+        this.pVel[i3 + 2] = vz;
+        this.pPos[i3] += vx * dt;
+        this.pPos[i3 + 1] += vy * dt;
+        this.pPos[i3 + 2] += vz * dt;
+        // Fades in over the first tenth of a second (while the cluster spreads), then out over its life.
+        const rem = 1 - pp;
+        this.pAlpha[p] = 0.75 * Math.pow(rem, 1.45) * Math.min(1, 0.25 + age * 7.5);
+        this.pSize[p] = this.pBase[p] * (0.48 + 0.62 * rem);
+        p++;
+      }
+      this.pCount = n;
+      this.pGeo.setDrawRange(0, n);
+      this.pPoints.visible = n > 0;
+      if (n > 0) {
+        this.pPosAttr.needsUpdate = true;
+        this.pSizeAttr.needsUpdate = true;
+        this.pAlphaAttr.needsUpdate = true;
+        if (this.pColDirty) {
+          this.pColAttr.needsUpdate = true;
+          this.pColDirty = false;
+        }
+      } else {
+        this.pColDirty = false;
+      }
     }
   }
 
   /** Kill everything in flight (used on retry). */
   clear(): void {
-    for (const sw of this.shockwaves) {
-      sw.active = false;
-      sw.mesh.visible = false;
+    for (let i = 0; i < SHOCKWAVE_POOL; i++) {
+      this.shockwaves[i].active = false;
+      this.shockwaves[i].mesh.visible = false;
     }
-    for (const arc of this.arcs) {
-      arc.active = false;
-      arc.ribbon.mesh.visible = false;
+    for (let i = 0; i < ARC_POOL; i++) {
+      this.arcs[i].active = false;
+      this.arcs[i].ribbon.mesh.visible = false;
     }
-    for (const dome of this.domes) {
-      dome.active = false;
-      dome.mesh.visible = false;
+    for (let i = 0; i < DOME_POOL; i++) {
+      this.domes[i].active = false;
+      this.domes[i].mesh.visible = false;
     }
-    this.pLife.fill(0);
-    this.pAlpha.fill(0);
-    this.pDirty = true;
+    this.swActive = 0;
+    this.arcActive = 0;
+    this.domeActive = 0;
+    this.pCount = 0;
+    this.pCursor = 0;
+    this.pColDirty = false;
+    this.pGeo.setDrawRange(0, 0);
+    this.pPoints.visible = false;
+  }
+
+  dispose(): void {
+    disposeTree(this.group);
   }
 }

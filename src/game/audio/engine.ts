@@ -1,5 +1,5 @@
 import { MUSIC, type VoiceCfg } from '../config';
-import { PhaseModel, VOICE_COUNT, type BeatEvent, type NearestBeat, type NearestResonance, type PhaseConfig } from './phaseModel';
+import { PhaseModel, VOICE_COUNT, type BeatEvent, type NearestResonance, type PhaseConfig } from './phaseModel';
 
 const SCHEDULER_INTERVAL_MS = 25;
 const LOOKAHEAD_SEC = 0.1;
@@ -8,7 +8,18 @@ const CHORD_DEDUP_WINDOW_SEC = 0.005;
 const MASTER_GAIN = Math.pow(0.8, 1.35) * 0.85;
 
 /** D major pentatonic, D5 upward. Manual-action SFX stay inside it. */
-const PENTATONIC = [587.33, 659.25, 739.99, 880.0, 987.77, 1174.66, 1318.51, 1479.98];
+const PENTATONIC = [587.33, 659.25, 739.99, 880.0, 987.77, 1174.66, 1318.51, 1479.98] as const;
+const SUPER_RISE = [587.33, 880.0, 1174.66, 1479.98, 1760.0] as const;
+const COUNTER_CHORD = [293.66, 587.33, 739.99, 880.0, 1174.66, 1479.98] as const;
+const REROLL_ARP = [739.99, 587.33, 440.0, 587.33, 880.0] as const;
+const STAGE_NOTES = [1174.66, 1479.98, 1760.0] as const;
+const VICTORY_RUN = [293.66, 369.99, 440.0, 587.33, 739.99, 880.0, 1174.66] as const;
+const VICTORY_CHORD = [146.83, 220.0, 293.66, 369.99, 440.0, 587.33, 880.0, 1174.66] as const;
+const BOSS_DOWN_CHORD = [146.83, 220.0, 293.66, 369.99, 440.0, 587.33, 739.99, 880.0, 1174.66] as const;
+const CARD_ARP = [293.66, 369.99, 440.0, 587.33, 739.99] as const;
+const CLEAR_ARP = [293.66, 440.0, 739.99, 880.0, 1174.66] as const;
+const START_NOTES = [146.83, 220.0, 293.66, 440.0] as const;
+const GAMEOVER_FALL = [587.33, 466.16, 349.23, 293.66, 233.08, 146.83] as const;
 
 const hz = (semitone: number): number => MUSIC.rootHz * Math.pow(2, semitone / 12);
 
@@ -47,18 +58,6 @@ function buildChord(chord: { readonly root: number; readonly home: readonly numb
 /** Every chord of every stage's progression, worked out once: nothing is allocated when a beat is scheduled. */
 const SONG: ChordTable[][] = MUSIC.progressions.map((prog) => prog.map((name) => buildChord(MUSIC.chords[name])));
 
-interface ToneOpts {
-  type?: OscillatorType;
-  freq: number;
-  endFreq?: number;
-  sweepSec?: number;
-  t: number;
-  atk?: number;
-  dec?: number;
-  gain?: number;
-  dest: AudioNode;
-}
-
 /**
  * Sample-accurate polyrhythm sequencer and synth. No audio files: every
  * timbre is a handful of oscillators and filtered noise.
@@ -73,6 +72,10 @@ export class AudioEngine {
   private musicFilter: BiquadFilterNode | null = null;
   private sfxBus: GainNode | null = null;
   private sessionBus: GainNode | null = null;
+  /** Persistent constant filters hanging off `sessionBus` (no per-beat BiquadFilterNode churn). */
+  private voiceBLp: BiquadFilterNode | null = null;
+  private coincDownLp: BiquadFilterNode | null = null;
+  private coincMidLp: BiquadFilterNode | null = null;
   /** The fine layer that joins the beats at a high pulse multiplier; it fades as a whole when the multiplier drops. */
   private layerBus: GainNode | null = null;
   private noise: AudioBuffer | null = null;
@@ -87,6 +90,7 @@ export class AudioEngine {
   private readonly lastShotSfx = [-Infinity, -Infinity, -Infinity];
   private lastWaveHitSfx = -Infinity;
   private lastSplashSfx = -Infinity;
+  private lastCancelSfx = -Infinity;
   private muted = false;
   /** Which progression plays (0..2 = Stage 1..3) and whether a boss is on the field. */
   private musicStage = 0;
@@ -96,9 +100,19 @@ export class AudioEngine {
   private frozenPos = 0;
   /** Beat nodes a Jammer is muting, one bit mask per orbit (bit k = node k): they sound as a damped thud. */
   private readonly jam = [0, 0, 0];
-  private lastCancelSfx = -Infinity;
   /** While true, scheduled sources are one-shots that outlive the music bus. */
   private inSfx = false;
+
+  private readonly onSourceEnded = (ev: Event): void => {
+    const src = ev.target as AudioScheduledSourceNode;
+    const list = this.activeSources;
+    const idx = list.indexOf(src);
+    if (idx !== -1) {
+      const last = list.length - 1;
+      if (idx !== last) list[idx] = list[last];
+      list.length = last;
+    }
+  };
 
   private readonly emit = (ev: BeatEvent): void => {
     this.playBeat(ev);
@@ -191,6 +205,19 @@ export class AudioEngine {
     bus.gain.setValueAtTime(1, t);
     bus.connect(this.musicFilter);
     this.sessionBus = bus;
+
+    const mkLp = (freq: number, q = 1): BiquadFilterNode => {
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.value = freq;
+      lp.Q.value = q;
+      lp.connect(bus);
+      return lp;
+    };
+    this.voiceBLp = mkLp(2800);
+    this.coincDownLp = mkLp(2300, 0.7);
+    this.coincMidLp = mkLp(1900, 0.7);
+
     const layer = ctx.createGain();
     layer.gain.setValueAtTime(this.intensity >= MUSIC.tickFrom ? 1 : 0, t);
     layer.connect(bus);
@@ -248,6 +275,9 @@ export class AudioEngine {
     const ctx = this.ctx;
     this.ctx = null;
     this.sessionBus = null;
+    this.voiceBLp = null;
+    this.coincDownLp = null;
+    this.coincMidLp = null;
     this.layerBus = null;
     this.activeSources.length = 0;
     if (ctx && ctx.state !== 'closed') void ctx.close();
@@ -276,15 +306,6 @@ export class AudioEngine {
     return this.model.cyclePosAt(this.ctx.currentTime);
   }
 
-  nearestBeat(t: number): NearestBeat | null {
-    return this.running ? this.model.nearestBeat(t) : null;
-  }
-
-  /** Signed seconds from `t` to the nearest Coincidence (2+ voices together), or null. */
-  nearestCoincidence(t: number): number | null {
-    return this.running ? this.model.nearestCoincidence(t) : null;
-  }
-
   /** Distance from `t` to the nearest resonance node crossing: what the manual pulse is judged against. */
   nearestResonance(t: number): NearestResonance | null {
     return this.running ? this.model.nearestResonance(t) : null;
@@ -296,13 +317,8 @@ export class AudioEngine {
     if (this.running) this.tick();
   }
 
-  setConfig(cfg: PhaseConfig): void {
-    const changed = this.model.updateConfig(cfg, this.now());
-    if (changed && this.running) this.tick();
-  }
-
   setVoices(voices: readonly VoiceCfg[], cycleSec: number): void {
-    this.setConfig({ cycleSec, voices });
+    if (this.model.updateConfig({ cycleSec, voices }, this.now()) && this.running) this.tick();
   }
 
   // -------------------------------------------------------------------------
@@ -375,6 +391,9 @@ export class AudioEngine {
     const ctx = this.ctx;
     const old = this.sessionBus;
     this.sessionBus = null;
+    this.voiceBLp = null;
+    this.coincDownLp = null;
+    this.coincMidLp = null;
     this.layerBus = null;
     const sources = this.activeSources.slice();
     this.activeSources.length = 0;
@@ -396,9 +415,9 @@ export class AudioEngine {
         }
       }, fadeSec * 1000 + 30);
     }
-    for (const src of sources) {
+    for (let i = 0; i < sources.length; i++) {
       try {
-        src.stop(t + fadeSec + 0.003);
+        sources[i].stop(t + fadeSec + 0.003);
       } catch {
         /* already stopped */
       }
@@ -408,33 +427,38 @@ export class AudioEngine {
   private register(src: AudioScheduledSourceNode): void {
     if (this.inSfx) return;
     this.activeSources.push(src);
-    src.onended = () => {
-      const idx = this.activeSources.indexOf(src);
-      if (idx !== -1) this.activeSources.splice(idx, 1);
-    };
+    src.onended = this.onSourceEnded;
   }
 
-  private tone(o: ToneOpts): void {
+  private tone(
+    dest: AudioNode,
+    t: number,
+    freq: number,
+    dec: number,
+    gainPeak: number,
+    type: OscillatorType = 'sine',
+    atk = 0.002,
+    endFreq = 0,
+    sweepSec = 0,
+  ): void {
     const ctx = this.ctx;
     if (!ctx) return;
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
-    osc.type = o.type ?? 'sine';
-    osc.frequency.setValueAtTime(o.freq, o.t);
-    if (o.endFreq && o.sweepSec) {
-      osc.frequency.exponentialRampToValueAtTime(o.endFreq, o.t + o.sweepSec);
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, t);
+    if (endFreq > 0 && sweepSec > 0) {
+      osc.frequency.exponentialRampToValueAtTime(endFreq, t + sweepSec);
     }
-    const atk = o.atk ?? 0.002;
-    const dec = o.dec ?? 0.25;
-    const peak = Math.max(0.0002, o.gain ?? 0.2);
-    gain.gain.setValueAtTime(0.0001, o.t);
-    gain.gain.linearRampToValueAtTime(peak, o.t + atk);
-    gain.gain.exponentialRampToValueAtTime(0.0001, o.t + atk + dec);
+    const peak = Math.max(0.0002, gainPeak);
+    gain.gain.setValueAtTime(0.0001, t);
+    gain.gain.linearRampToValueAtTime(peak, t + atk);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t + atk + dec);
     osc.connect(gain);
-    gain.connect(o.dest);
+    gain.connect(dest);
     this.register(osc);
-    osc.start(o.t);
-    osc.stop(o.t + atk + dec + 0.015);
+    osc.start(t);
+    osc.stop(t + atk + dec + 0.015);
   }
 
   private noiseBurst(
@@ -476,72 +500,53 @@ export class AudioEngine {
   /** A beat node muted by a Jammer: the note is gone, a short dead thud is left where it was. */
   private playMuted(time: number, dest: AudioNode): void {
     const t = Math.max(this.now(), time);
-    this.tone({ freq: 96, endFreq: 60, sweepSec: 0.05, t, atk: 0.002, dec: 0.06, gain: 0.15, dest });
+    this.tone(dest, t, 96, 0.06, 0.15, 'sine', 0.002, 60, 0.05);
     this.noiseBurst(t, dest, 'lowpass', 420, 0.7, 0.09, 0.001, 0.045);
   }
 
   /** Voice A: warm low wooden pluck (marimba). `freq` is its fundamental. */
   private playVoiceA(time: number, down: boolean, dest: AudioNode, freq: number): void {
     const t = Math.max(this.now(), time);
-    this.tone({ freq, t, atk: 0.002, dec: down ? 0.34 : 0.25, gain: down ? 0.34 : 0.25, dest });
-    this.tone({ freq: freq / 2, t, atk: 0.003, dec: down ? 0.28 : 0.16, gain: down ? 0.16 : 0.055, dest });
+    this.tone(dest, t, freq, down ? 0.34 : 0.25, down ? 0.34 : 0.25);
+    this.tone(dest, t, freq / 2, down ? 0.28 : 0.16, down ? 0.16 : 0.055, 'sine', 0.003);
     // The mallet's click stays where it is: it is the wood, not the note.
-    this.tone({ freq: 1170.0, t, atk: 0.001, dec: 0.042, gain: down ? 0.1 : 0.07, dest });
+    this.tone(dest, t, 1170.0, 0.042, down ? 0.1 : 0.07, 'sine', 0.001);
     this.noiseBurst(t, dest, 'bandpass', down ? 1420 : 1260, 3.2, down ? 0.14 : 0.09, 0.0012, 0.017);
   }
 
   /** Voice B: crisp higher pluck (kalimba). */
   private playVoiceB(time: number, down: boolean, dest: AudioNode, freq: number): void {
-    const ctx = this.ctx;
-    if (!ctx) return;
-    const t = Math.max(ctx.currentTime, time);
-    this.tone({ freq, t, atk: 0.002, dec: down ? 0.29 : 0.21, gain: down ? 0.25 : 0.19, dest });
-    const lp = ctx.createBiquadFilter();
-    lp.type = 'lowpass';
-    lp.frequency.setValueAtTime(2800, t);
-    lp.connect(dest);
-    this.tone({ type: 'triangle', freq: freq * 2, t, atk: 0.0015, dec: down ? 0.085 : 0.065, gain: down ? 0.085 : 0.06, dest: lp });
-    this.tone({ freq: freq * 4, endFreq: freq * 2, sweepSec: 0.009, t, atk: 0.001, dec: 0.024, gain: down ? 0.065 : 0.045, dest });
+    if (!this.ctx || !this.voiceBLp) return;
+    const t = Math.max(this.ctx.currentTime, time);
+    this.tone(dest, t, freq, down ? 0.29 : 0.21, down ? 0.25 : 0.19);
+    this.tone(this.voiceBLp, t, freq * 2, down ? 0.085 : 0.065, down ? 0.085 : 0.06, 'triangle', 0.0015);
+    this.tone(dest, t, freq * 4, 0.024, down ? 0.065 : 0.045, 'sine', 0.001, freq * 2, 0.009);
   }
 
   /** Voice C: crystalline bell with inharmonic shimmer partials. */
   private playVoiceC(time: number, down: boolean, dest: AudioNode, freq: number): void {
     const t = Math.max(this.now(), time);
-    this.tone({ freq, t, atk: 0.0015, dec: down ? 0.6 : 0.48, gain: down ? 0.155 : 0.12, dest });
-    this.tone({ freq: freq * 2.0034, t, atk: 0.0015, dec: down ? 0.38 : 0.3, gain: down ? 0.062 : 0.046, dest });
-    this.tone({ freq: freq * 2.756, t, atk: 0.001, dec: 0.16, gain: down ? 0.032 : 0.022, dest });
+    this.tone(dest, t, freq, down ? 0.6 : 0.48, down ? 0.155 : 0.12, 'sine', 0.0015);
+    this.tone(dest, t, freq * 2.0034, down ? 0.38 : 0.3, down ? 0.062 : 0.046, 'sine', 0.0015);
+    this.tone(dest, t, freq * 2.756, 0.16, down ? 0.032 : 0.022, 'sine', 0.001);
     // The last stage leans on the bell's third partial: the same notes, a harder light.
-    if (this.musicStage >= 2) this.tone({ type: 'triangle', freq: freq * 3, t, atk: 0.001, dec: 0.1, gain: 0.012, dest });
+    if (this.musicStage >= 2) this.tone(dest, t, freq * 3, 0.1, 0.012, 'triangle', 0.001);
   }
 
   /** Coincidence: the chord of the moment, once per simultaneous timestamp, with a soft kick underneath. */
   private playCoincidenceChord(time: number, down: boolean, voices: number, dest: AudioNode, chord: ChordTable): void {
-    const ctx = this.ctx;
-    if (!ctx) return;
-    const t = Math.max(ctx.currentTime, time);
-    const lp = ctx.createBiquadFilter();
-    lp.type = 'lowpass';
-    lp.frequency.setValueAtTime(down ? 2300 : 1900, t);
-    lp.Q.setValueAtTime(0.7, t);
-    lp.connect(dest);
+    const lp = down ? this.coincDownLp : this.coincMidLp;
+    if (!this.ctx || !lp) return;
+    const t = Math.max(this.ctx.currentTime, time);
 
     // The whole voicing on the downbeat (low root and all); elsewhere a lighter one without the low root.
     const notes = chord.stack;
     const decay = down ? 0.78 : 0.54;
-    const lift = voices >= 3 ? 1.25 : 1;
-    const perNote = (down ? 0.062 : 0.052) * lift;
+    const perNote = (down ? 0.062 : 0.052) * (voices >= 3 ? 1.25 : 1);
     for (let i = down ? 0 : 1; i < notes.length; i++) {
-      this.tone({
-        type: i === 1 || i === 2 ? 'triangle' : 'sine',
-        freq: notes[i],
-        t,
-        atk: 0.014,
-        dec: decay,
-        gain: perNote,
-        dest: lp,
-      });
+      this.tone(lp, t, notes[i], decay, perNote, i === 1 || i === 2 ? 'triangle' : 'sine', 0.014);
     }
-    this.tone({ freq: 118, endFreq: 46, sweepSec: 0.1, t, atk: 0.002, dec: down ? 0.34 : 0.24, gain: down ? 0.36 : 0.24, dest });
+    this.tone(dest, t, 118, down ? 0.34 : 0.24, down ? 0.36 : 0.24, 'sine', 0.002, 46, 0.1);
     this.noiseBurst(t, dest, 'highpass', 5200, 0.6, down ? 0.04 : 0.026, 0.004, 0.24);
   }
 
@@ -549,9 +554,9 @@ export class AudioEngine {
   private playResonance(time: number): void {
     const dest = this.sessionBus;
     if (!this.ctx || !dest) return;
-    this.tone({ freq: 2349.32, t: time, atk: 0.001, dec: 0.3, gain: 0.05, dest });
-    this.tone({ type: 'triangle', freq: 1760, t: time, atk: 0.001, dec: 0.16, gain: 0.035, dest });
-    this.tone({ freq: 4698.64, t: time, atk: 0.001, dec: 0.08, gain: 0.012, dest });
+    this.tone(dest, time, 2349.32, 0.3, 0.05, 'sine', 0.001);
+    this.tone(dest, time, 1760, 0.16, 0.035, 'triangle', 0.001);
+    this.tone(dest, time, 4698.64, 0.08, 0.012, 'sine', 0.001);
   }
 
   /**
@@ -582,10 +587,10 @@ export class AudioEngine {
       const t = Math.max(this.now(), ev.time);
       // Later stages put a low octave under the bar line; a boss adds a held D below everything.
       const sub = MUSIC.subGain[this.musicStage];
-      if (sub > 0) this.tone({ freq: chord.bass / 4 >= 40 ? chord.bass / 4 : chord.bass / 2, t, atk: 0.006, dec: 0.7, gain: sub, dest });
+      if (sub > 0) this.tone(dest, t, chord.bass / 4 >= 40 ? chord.bass / 4 : chord.bass / 2, 0.7, sub, 'sine', 0.006);
       if (this.bossMusic) {
-        this.tone({ freq: MUSIC.rootHz / 4, t, atk: 0.01, dec: 1.5, gain: MUSIC.bossPedalGain, dest });
-        this.tone({ type: 'triangle', freq: (MUSIC.rootHz / 4) * 3, t, atk: 0.01, dec: 0.5, gain: MUSIC.bossPedalGain * 0.14, dest });
+        this.tone(dest, t, MUSIC.rootHz / 4, 1.5, MUSIC.bossPedalGain, 'sine', 0.01);
+        this.tone(dest, t, (MUSIC.rootHz / 4) * 3, 0.5, MUSIC.bossPedalGain * 0.14, 'triangle', 0.01);
       }
     }
 
@@ -596,7 +601,7 @@ export class AudioEngine {
       const u = (this.intensity - MUSIC.tickFrom) / Math.max(1e-6, 1 - MUSIC.tickFrom);
       this.noiseBurst(t, layer, 'highpass', 9200, 0.7, 0.011 + 0.007 * u, 0.001, 0.028);
       if (this.intensity >= MUSIC.sparkleFrom && !muted) {
-        this.tone({ freq: freq * (ev.voice === 0 ? 4 : 2), t, atk: 0.001, dec: 0.22, gain: 0.02, dest: layer });
+        this.tone(layer, t, freq * (ev.voice === 0 ? 4 : 2), 0.22, 0.02, 'sine', 0.001);
       }
     }
 
@@ -607,103 +612,97 @@ export class AudioEngine {
   }
 
   // -------------------------------------------------------------------------
-  // SFX (manual actions and game events — immediate, on the SFX bus)
+  // SFX (manual actions and game events — immediate, on the SFX bus, zero closures)
   // -------------------------------------------------------------------------
-
-  private sfx(fn: (dest: AudioNode, t: number, ctx: AudioContext) => void): void {
-    const ctx = this.ctx;
-    const dest = this.sfxBus;
-    if (!ctx || !dest) return;
-    this.inSfx = true;
-    try {
-      fn(dest, ctx.currentTime, ctx);
-    } finally {
-      this.inSfx = false;
-    }
-  }
 
   /**
    * Manual pulse. JUST rings a pentatonic note that climbs with the pulse
-   * multiplier and gains overtones and sparkle on the way up; SUPER JUST (on a
-   * Coincidence) adds a rising D-major flourish on top; GOOD is the plain
-   * thump with a quiet root; MISS is a dull, short thud.
+   * multiplier and gains overtones and sparkle on the way up; SUPER JUST
+   * adds a rising D-major flourish on top; GOOD is the plain thump with a
+   * quiet root; MISS is a dull, short thud.
    * @param level how far up the multiplier is after this pulse, in four steps (1..4)
    */
   sfxPulse(judge: 'super' | 'just' | 'good' | 'miss', level: number): void {
-    this.sfx((dest, t) => {
-      if (judge === 'miss') {
-        this.tone({ freq: 124, endFreq: 54, sweepSec: 0.1, t, atk: 0.002, dec: 0.15, gain: 0.2, dest });
-        this.noiseBurst(t, dest, 'lowpass', 620, 0.7, 0.045, 0.004, 0.1, 220);
-        return;
-      }
-      if (judge === 'good') {
-        this.tone({ freq: 168, endFreq: 68, sweepSec: 0.12, t, atk: 0.002, dec: 0.22, gain: 0.3, dest });
-        this.tone({ freq: PENTATONIC[0] / 2, t, atk: 0.003, dec: 0.3, gain: 0.075, dest });
-        this.tone({ type: 'triangle', freq: PENTATONIC[0], t, atk: 0.003, dec: 0.18, gain: 0.03, dest });
-        this.noiseBurst(t, dest, 'bandpass', 1400, 1.1, 0.07, 0.004, 0.13, 420);
-        return;
-      }
+    const ctx = this.ctx;
+    const dest = this.sfxBus;
+    if (!ctx || !dest) return;
+    const t = ctx.currentTime;
+    this.inSfx = true;
+    if (judge === 'miss') {
+      this.tone(dest, t, 124, 0.15, 0.2, 'sine', 0.002, 54, 0.1);
+      this.noiseBurst(t, dest, 'lowpass', 620, 0.7, 0.045, 0.004, 0.1, 220);
+    } else if (judge === 'good') {
+      this.tone(dest, t, 168, 0.22, 0.3, 'sine', 0.002, 68, 0.12);
+      this.tone(dest, t, PENTATONIC[0] / 2, 0.3, 0.075, 'sine', 0.003);
+      this.tone(dest, t, PENTATONIC[0], 0.18, 0.03, 'triangle', 0.003);
+      this.noiseBurst(t, dest, 'bandpass', 1400, 1.1, 0.07, 0.004, 0.13, 420);
+    } else {
       const lv = Math.min(4, Math.max(1, Math.round(level)));
       const note = PENTATONIC[lv - 1];
-      this.tone({ freq: 220, endFreq: 73.42, sweepSec: 0.16, t, atk: 0.002, dec: 0.36, gain: 0.4, dest });
-      this.tone({ freq: note, t, atk: 0.002, dec: 0.55, gain: 0.17, dest });
-      this.tone({ freq: note * 2, t, atk: 0.002, dec: 0.32, gain: 0.06, dest });
-      this.tone({ type: 'triangle', freq: note * 1.5, t: t + 0.03, atk: 0.003, dec: 0.4, gain: 0.05, dest });
+      this.tone(dest, t, 220, 0.36, 0.4, 'sine', 0.002, 73.42, 0.16);
+      this.tone(dest, t, note, 0.55, 0.17);
+      this.tone(dest, t, note * 2, 0.32, 0.06);
+      this.tone(dest, t + 0.03, note * 1.5, 0.4, 0.05, 'triangle', 0.003);
       this.noiseBurst(t, dest, 'highpass', 6500, 0.7, 0.06, 0.002, 0.2);
       this.noiseBurst(t, dest, 'bandpass', 700, 0.9, 0.09, 0.004, 0.22, 2600);
-      // Overtones and sparkle stack up with the multiplier.
-      if (lv >= 2) this.tone({ freq: note * 2, t: t + 0.012, atk: 0.002, dec: 0.6, gain: 0.04, dest });
+      if (lv >= 2) this.tone(dest, t + 0.012, note * 2, 0.6, 0.04);
       if (lv >= 3) {
-        this.tone({ type: 'triangle', freq: note * 3, t: t + 0.024, atk: 0.002, dec: 0.5, gain: 0.026, dest });
+        this.tone(dest, t + 0.024, note * 3, 0.5, 0.026, 'triangle');
         this.noiseBurst(t + 0.01, dest, 'highpass', 9000, 0.7, 0.035, 0.002, 0.3);
       }
       if (lv >= 4) {
-        this.tone({ freq: PENTATONIC[5], t: t + 0.06, atk: 0.002, dec: 0.34, gain: 0.04, dest });
-        this.tone({ freq: PENTATONIC[7], t: t + 0.12, atk: 0.002, dec: 0.5, gain: 0.034, dest });
-        this.tone({ freq: note * 4, t: t + 0.03, atk: 0.002, dec: 0.4, gain: 0.014, dest });
+        this.tone(dest, t + 0.06, PENTATONIC[5], 0.34, 0.04);
+        this.tone(dest, t + 0.12, PENTATONIC[7], 0.5, 0.034);
+        this.tone(dest, t + 0.03, note * 4, 0.4, 0.014);
       }
       if (judge === 'super') {
-        // D A D F# A, an octave above the chord it landed on.
-        const rise = [587.33, 880.0, 1174.66, 1479.98, 1760.0];
-        for (let i = 0; i < rise.length; i++) {
-          this.tone({ type: 'triangle', freq: rise[i], t: t + 0.02 + i * 0.032, atk: 0.002, dec: 0.5, gain: 0.05, dest });
+        for (let i = 0; i < SUPER_RISE.length; i++) {
+          this.tone(dest, t + 0.02 + i * 0.032, SUPER_RISE[i], 0.5, 0.05, 'triangle');
         }
-        this.tone({ freq: 73.42, endFreq: 55, sweepSec: 0.2, t, atk: 0.003, dec: 0.5, gain: 0.26, dest });
+        this.tone(dest, t, 73.42, 0.5, 0.26, 'sine', 0.003, 55, 0.2);
         this.noiseBurst(t + 0.02, dest, 'highpass', 8000, 0.6, 0.05, 0.004, 0.42);
       }
-    });
+    }
+    this.inSfx = false;
   }
 
   /** @param weight 0 light (swarmers, mites) / 1 normal / 2 heavy */
   sfxKill(weight: number): void {
-    this.sfx((dest, t) => {
-      if (t - this.lastKillSfx < 0.035) return;
-      this.lastKillSfx = t;
-      const heavy = weight >= 2;
-      const light = weight <= 0;
-      const note = PENTATONIC[Math.floor(Math.random() * PENTATONIC.length)] * (heavy ? 1 : 2);
-      this.tone({ freq: note, t, atk: 0.001, dec: heavy ? 0.34 : light ? 0.08 : 0.13, gain: heavy ? 0.1 : light ? 0.032 : 0.05, dest });
-      this.tone({ freq: note * 2.76, t, atk: 0.001, dec: 0.05, gain: light ? 0.01 : 0.018, dest });
-      if (heavy) {
-        this.tone({ freq: 130, endFreq: 52, sweepSec: 0.14, t, atk: 0.002, dec: 0.3, gain: 0.22, dest });
-        this.noiseBurst(t, dest, 'bandpass', 900, 0.8, 0.08, 0.003, 0.2, 300);
-      }
-    });
+    const ctx = this.ctx;
+    const dest = this.sfxBus;
+    if (!ctx || !dest) return;
+    const t = ctx.currentTime;
+    if (t - this.lastKillSfx < 0.035) return;
+    this.lastKillSfx = t;
+    this.inSfx = true;
+    const heavy = weight >= 2;
+    const light = weight <= 0;
+    const note = PENTATONIC[Math.floor(Math.random() * PENTATONIC.length)] * (heavy ? 1 : 2);
+    this.tone(dest, t, note, heavy ? 0.34 : light ? 0.08 : 0.13, heavy ? 0.1 : light ? 0.032 : 0.05, 'sine', 0.001);
+    this.tone(dest, t, note * 2.76, 0.05, light ? 0.01 : 0.018, 'sine', 0.001);
+    if (heavy) {
+      this.tone(dest, t, 130, 0.3, 0.22, 'sine', 0.002, 52, 0.14);
+      this.noiseBurst(t, dest, 'bandpass', 900, 0.8, 0.08, 0.003, 0.2, 300);
+    }
+    this.inSfx = false;
   }
 
   /**
    * The front of a manual pulse reaches an enemy: a light, dry tick. The wave crosses the
    * field off the beat, so the tick carries no pitch — it cannot clash with the song.
-   * @param count enemies reached this frame (a row struck at once ticks a little louder, not longer)
    */
   sfxWaveHit(count: number): void {
-    this.sfx((dest, t) => {
-      if (t - this.lastWaveHitSfx < 0.03) return;
-      this.lastWaveHitSfx = t;
-      const g = Math.min(1.8, 0.8 + 0.2 * count);
-      this.noiseBurst(t, dest, 'bandpass', 3400, 2.2, 0.05 * g, 0.001, 0.045, 1500);
-      this.noiseBurst(t, dest, 'highpass', 7200, 0.7, 0.022 * g, 0.001, 0.03);
-    });
+    const ctx = this.ctx;
+    const dest = this.sfxBus;
+    if (!ctx || !dest) return;
+    const t = ctx.currentTime;
+    if (t - this.lastWaveHitSfx < 0.03) return;
+    this.lastWaveHitSfx = t;
+    this.inSfx = true;
+    const g = Math.min(1.8, 0.8 + 0.2 * count);
+    this.noiseBurst(t, dest, 'bandpass', 3400, 2.2, 0.05 * g, 0.001, 0.045, 1500);
+    this.noiseBurst(t, dest, 'highpass', 7200, 0.7, 0.022 * g, 0.001, 0.03);
+    this.inSfx = false;
   }
 
   /**
@@ -711,248 +710,328 @@ export class AudioEngine {
    * always on the beat that fired it: A low and round, B glassy, C a soft bell.
    */
   sfxOrb(voice: number, downbeat: boolean): void {
-    this.sfx((dest, t) => {
-      if (t - this.lastShotSfx[voice] < 0.03) return;
-      this.lastShotSfx[voice] = t;
-      const g = downbeat ? 1.4 : 1;
-      if (voice === 0) {
-        this.tone({ type: 'triangle', freq: 587.33, endFreq: 293.66, sweepSec: 0.09, t, atk: 0.001, dec: 0.12, gain: 0.045 * g, dest });
-        this.noiseBurst(t, dest, 'bandpass', 2400, 1.6, 0.03 * g, 0.001, 0.05, 900);
-      } else if (voice === 1) {
-        this.tone({ freq: 1760, endFreq: 1174.66, sweepSec: 0.06, t, atk: 0.001, dec: 0.08, gain: 0.022 * g, dest });
-        this.tone({ type: 'triangle', freq: 880, t, atk: 0.001, dec: 0.05, gain: 0.012 * g, dest });
-      } else {
-        this.tone({ freq: 739.99, endFreq: 493.88, sweepSec: 0.12, t, atk: 0.002, dec: 0.16, gain: 0.03 * g, dest });
-        this.noiseBurst(t, dest, 'lowpass', 1400, 0.8, 0.02 * g, 0.002, 0.08, 500);
-      }
-    });
+    const ctx = this.ctx;
+    const dest = this.sfxBus;
+    if (!ctx || !dest) return;
+    const t = ctx.currentTime;
+    if (t - this.lastShotSfx[voice] < 0.03) return;
+    this.lastShotSfx[voice] = t;
+    this.inSfx = true;
+    const g = downbeat ? 1.4 : 1;
+    if (voice === 0) {
+      this.tone(dest, t, 587.33, 0.12, 0.045 * g, 'triangle', 0.001, 293.66, 0.09);
+      this.noiseBurst(t, dest, 'bandpass', 2400, 1.6, 0.03 * g, 0.001, 0.05, 900);
+    } else if (voice === 1) {
+      this.tone(dest, t, 1760, 0.08, 0.022 * g, 'sine', 0.001, 1174.66, 0.06);
+      this.tone(dest, t, 880, 0.05, 0.012 * g, 'triangle', 0.001);
+    } else {
+      this.tone(dest, t, 739.99, 0.16, 0.03 * g, 'sine', 0.002, 493.88, 0.12);
+      this.noiseBurst(t, dest, 'lowpass', 1400, 0.8, 0.02 * g, 0.002, 0.08, 500);
+    }
+    this.inSfx = false;
   }
 
   /** Orbit C's orb bursts where it lands. Unpitched: it happens off the beat and must not clash with the song. */
   sfxSplash(): void {
-    this.sfx((dest, t) => {
-      if (t - this.lastSplashSfx < 0.06) return;
-      this.lastSplashSfx = t;
-      this.noiseBurst(t, dest, 'bandpass', 760, 0.9, 0.035, 0.003, 0.14, 260);
-    });
+    const ctx = this.ctx;
+    const dest = this.sfxBus;
+    if (!ctx || !dest) return;
+    const t = ctx.currentTime;
+    if (t - this.lastSplashSfx < 0.06) return;
+    this.lastSplashSfx = t;
+    this.inSfx = true;
+    this.noiseBurst(t, dest, 'bandpass', 760, 0.9, 0.035, 0.003, 0.14, 260);
+    this.inSfx = false;
   }
 
   /** A boss is about to act (one node crossing ahead): a single low blip that bends up into the tritone. */
   sfxBossTell(): void {
-    this.sfx((dest, t) => {
-      this.tone({ type: 'triangle', freq: 146.83, endFreq: 207.65, sweepSec: 0.12, t, atk: 0.004, dec: 0.2, gain: 0.075, dest });
-      this.noiseBurst(t, dest, 'bandpass', 900, 1.6, 0.03, 0.002, 0.07, 1800);
-    });
+    const ctx = this.ctx;
+    const dest = this.sfxBus;
+    if (!ctx || !dest) return;
+    const t = ctx.currentTime;
+    this.inSfx = true;
+    this.tone(dest, t, 146.83, 0.2, 0.075, 'triangle', 0.004, 207.65, 0.12);
+    this.noiseBurst(t, dest, 'bandpass', 900, 1.6, 0.03, 0.002, 0.07, 1800);
+    this.inSfx = false;
   }
 
   /** COUNTER: a boss's attack broken by a SUPER JUST. A bright D major chord, struck all at once. */
   sfxCounter(): void {
-    this.sfx((dest, t) => {
-      const chord = [293.66, 587.33, 739.99, 880.0, 1174.66, 1479.98];
-      for (let i = 0; i < chord.length; i++) {
-        this.tone({ type: i % 2 === 0 ? 'triangle' : 'sine', freq: chord[i], t: t + 0.004 * i, atk: 0.002, dec: 0.7, gain: 0.07, dest });
-      }
-      this.tone({ freq: 196, endFreq: 73.42, sweepSec: 0.12, t, atk: 0.002, dec: 0.4, gain: 0.36, dest });
-      this.noiseBurst(t, dest, 'highpass', 6000, 0.7, 0.09, 0.001, 0.18);
-      this.noiseBurst(t, dest, 'bandpass', 1200, 0.8, 0.1, 0.002, 0.12, 3400);
-    });
+    const ctx = this.ctx;
+    const dest = this.sfxBus;
+    if (!ctx || !dest) return;
+    const t = ctx.currentTime;
+    this.inSfx = true;
+    for (let i = 0; i < COUNTER_CHORD.length; i++) {
+      this.tone(dest, t + 0.004 * i, COUNTER_CHORD[i], 0.7, 0.07, i % 2 === 0 ? 'triangle' : 'sine');
+    }
+    this.tone(dest, t, 196, 0.4, 0.36, 'sine', 0.002, 73.42, 0.12);
+    this.noiseBurst(t, dest, 'highpass', 6000, 0.7, 0.09, 0.001, 0.18);
+    this.noiseBurst(t, dest, 'bandpass', 1200, 0.8, 0.1, 0.002, 0.12, 3400);
+    this.inSfx = false;
   }
 
   /** A noise bolt leaves its Spire (or a boss): a short dry rasp, no pitch. */
   sfxNoiseShot(): void {
-    this.sfx((dest, t) => {
-      this.noiseBurst(t, dest, 'bandpass', 1500, 2.2, 0.05, 0.002, 0.09, 520);
-    });
+    const ctx = this.ctx;
+    const dest = this.sfxBus;
+    if (!ctx || !dest) return;
+    this.inSfx = true;
+    this.noiseBurst(ctx.currentTime, dest, 'bandpass', 1500, 2.2, 0.05, 0.002, 0.09, 520);
+    this.inSfx = false;
   }
 
   /** A JUST wave erases a noise bolt: a small snap. Unpitched — the wave reaches it off the beat. */
   sfxShotCancel(): void {
-    this.sfx((dest, t) => {
-      if (t - this.lastCancelSfx < 0.04) return;
-      this.lastCancelSfx = t;
-      this.noiseBurst(t, dest, 'highpass', 4800, 0.8, 0.06, 0.001, 0.05);
-      this.noiseBurst(t, dest, 'bandpass', 2300, 3.0, 0.04, 0.001, 0.035);
-    });
+    const ctx = this.ctx;
+    const dest = this.sfxBus;
+    if (!ctx || !dest) return;
+    const t = ctx.currentTime;
+    if (t - this.lastCancelSfx < 0.04) return;
+    this.lastCancelSfx = t;
+    this.inSfx = true;
+    this.noiseBurst(t, dest, 'highpass', 4800, 0.8, 0.06, 0.001, 0.05);
+    this.noiseBurst(t, dest, 'bandpass', 2300, 3.0, 0.04, 0.001, 0.035);
+    this.inSfx = false;
   }
 
   /** Dissonance zones appear on the floor: a low breath of noise rising under the bar line. */
   sfxHazardArm(): void {
-    this.sfx((dest, t) => {
-      this.noiseBurst(t, dest, 'bandpass', 180, 1.4, 0.07, 0.02, 0.34, 420);
-    });
+    const ctx = this.ctx;
+    const dest = this.sfxBus;
+    if (!ctx || !dest) return;
+    this.inSfx = true;
+    this.noiseBurst(ctx.currentTime, dest, 'bandpass', 180, 1.4, 0.07, 0.02, 0.34, 420);
+    this.inSfx = false;
   }
 
   /** The zones go off, one cycle later on the downbeat: a dull blast. */
   sfxHazard(): void {
-    this.sfx((dest, t) => {
-      this.tone({ freq: 110, endFreq: 46, sweepSec: 0.16, t, atk: 0.002, dec: 0.26, gain: 0.22, dest });
-      this.noiseBurst(t, dest, 'lowpass', 900, 0.8, 0.12, 0.002, 0.2, 200);
-    });
+    const ctx = this.ctx;
+    const dest = this.sfxBus;
+    if (!ctx || !dest) return;
+    const t = ctx.currentTime;
+    this.inSfx = true;
+    this.tone(dest, t, 110, 0.26, 0.22, 'sine', 0.002, 46, 0.16);
+    this.noiseBurst(t, dest, 'lowpass', 900, 0.8, 0.12, 0.002, 0.2, 200);
+    this.inSfx = false;
   }
 
   /** A Jammer breaks and the nodes it muted ring free: two bright notes up the scale. */
   sfxJamClear(): void {
-    this.sfx((dest, t) => {
-      this.tone({ type: 'triangle', freq: 880.0, t, atk: 0.002, dec: 0.2, gain: 0.07, dest });
-      this.tone({ type: 'triangle', freq: 1174.66, t: t + 0.06, atk: 0.002, dec: 0.3, gain: 0.08, dest });
-      this.tone({ freq: 2349.32, t: t + 0.06, atk: 0.002, dec: 0.16, gain: 0.025, dest });
-    });
+    const ctx = this.ctx;
+    const dest = this.sfxBus;
+    if (!ctx || !dest) return;
+    const t = ctx.currentTime;
+    this.inSfx = true;
+    this.tone(dest, t, 880.0, 0.2, 0.07, 'triangle');
+    this.tone(dest, t + 0.06, 1174.66, 0.3, 0.08, 'triangle');
+    this.tone(dest, t + 0.06, 2349.32, 0.16, 0.025);
+    this.inSfx = false;
   }
 
   /** Beat step: the heart darts. Air, no pitch. */
   sfxStep(): void {
-    this.sfx((dest, t) => {
-      this.noiseBurst(t, dest, 'bandpass', 700, 1.2, 0.04, 0.004, 0.12, 2600);
-    });
+    const ctx = this.ctx;
+    const dest = this.sfxBus;
+    if (!ctx || !dest) return;
+    this.inSfx = true;
+    this.noiseBurst(ctx.currentTime, dest, 'bandpass', 700, 1.2, 0.04, 0.004, 0.12, 2600);
+    this.inSfx = false;
   }
 
   /** The cards are dealt again. */
   sfxReroll(): void {
-    this.sfx((dest, t) => {
-      const arp = [739.99, 587.33, 440.0, 587.33, 880.0];
-      for (let i = 0; i < arp.length; i++) {
-        this.tone({ type: 'triangle', freq: arp[i], t: t + i * 0.035, atk: 0.003, dec: 0.22, gain: 0.06, dest });
-      }
-      this.noiseBurst(t, dest, 'highpass', 6500, 0.6, 0.03, 0.004, 0.18);
-    });
+    const ctx = this.ctx;
+    const dest = this.sfxBus;
+    if (!ctx || !dest) return;
+    const t = ctx.currentTime;
+    this.inSfx = true;
+    for (let i = 0; i < REROLL_ARP.length; i++) {
+      this.tone(dest, t + i * 0.035, REROLL_ARP[i], 0.22, 0.06, 'triangle', 0.003);
+    }
+    this.noiseBurst(t, dest, 'highpass', 6500, 0.6, 0.03, 0.004, 0.18);
+    this.inSfx = false;
   }
 
   /** A new attack sector is about to open: two low warning notes (the tritone the noise is made of). */
   sfxWarn(): void {
-    this.sfx((dest, t) => {
-      this.tone({ type: 'triangle', freq: 207.65, t, atk: 0.004, dec: 0.14, gain: 0.07, dest });
-      this.tone({ type: 'triangle', freq: 207.65, t: t + 0.2, atk: 0.004, dec: 0.2, gain: 0.07, dest });
-      this.tone({ freq: 103.83, t, atk: 0.004, dec: 0.36, gain: 0.08, dest });
-    });
+    const ctx = this.ctx;
+    const dest = this.sfxBus;
+    if (!ctx || !dest) return;
+    const t = ctx.currentTime;
+    this.inSfx = true;
+    this.tone(dest, t, 207.65, 0.14, 0.07, 'triangle', 0.004);
+    this.tone(dest, t + 0.2, 207.65, 0.2, 0.07, 'triangle', 0.004);
+    this.tone(dest, t, 103.83, 0.36, 0.08, 'sine', 0.004);
+    this.inSfx = false;
   }
 
   /** A stage opens: the resonance nodes ring in, one bright note each. */
   sfxStage(nodes: number): void {
-    this.sfx((dest, t) => {
-      const notes = [1174.66, 1479.98, 1760];
-      for (let i = 0; i < Math.min(3, nodes); i++) {
-        this.tone({ freq: notes[i], t: t + i * 0.11, atk: 0.002, dec: 0.7, gain: 0.07, dest });
-        this.tone({ type: 'triangle', freq: notes[i] * 2, t: t + i * 0.11, atk: 0.002, dec: 0.3, gain: 0.025, dest });
-      }
-    });
+    const ctx = this.ctx;
+    const dest = this.sfxBus;
+    if (!ctx || !dest) return;
+    const t = ctx.currentTime;
+    this.inSfx = true;
+    const limit = Math.min(3, nodes);
+    for (let i = 0; i < limit; i++) {
+      this.tone(dest, t + i * 0.11, STAGE_NOTES[i], 0.7, 0.07);
+      this.tone(dest, t + i * 0.11, STAGE_NOTES[i] * 2, 0.3, 0.025, 'triangle');
+    }
+    this.inSfx = false;
   }
 
   /** Every stage cleared: a rising D major run that lands on a wide chord. */
   sfxVictory(): void {
-    this.sfx((dest, t) => {
-      const run = [293.66, 369.99, 440, 587.33, 739.99, 880, 1174.66];
-      for (let i = 0; i < run.length; i++) {
-        this.tone({ type: 'triangle', freq: run[i], t: t + i * 0.09, atk: 0.004, dec: 0.5, gain: 0.07, dest });
-      }
-      const chord = [146.83, 220, 293.66, 369.99, 440, 587.33, 880, 1174.66];
-      for (let i = 0; i < chord.length; i++) {
-        this.tone({ type: i % 2 === 0 ? 'triangle' : 'sine', freq: chord[i], t: t + 0.72, atk: 0.02, dec: 2.4, gain: 0.055, dest });
-      }
-    });
+    const ctx = this.ctx;
+    const dest = this.sfxBus;
+    if (!ctx || !dest) return;
+    const t = ctx.currentTime;
+    this.inSfx = true;
+    for (let i = 0; i < VICTORY_RUN.length; i++) {
+      this.tone(dest, t + i * 0.09, VICTORY_RUN[i], 0.5, 0.07, 'triangle', 0.004);
+    }
+    for (let i = 0; i < VICTORY_CHORD.length; i++) {
+      this.tone(dest, t + 0.72, VICTORY_CHORD[i], 2.4, 0.055, i % 2 === 0 ? 'triangle' : 'sine', 0.02);
+    }
+    this.inSfx = false;
   }
 
   /** A Splitter cracking into Mites. */
   sfxSplit(): void {
-    this.sfx((dest, t) => {
-      this.tone({ type: 'triangle', freq: 880, endFreq: 1479.98, sweepSec: 0.08, t, atk: 0.001, dec: 0.12, gain: 0.05, dest });
-      this.noiseBurst(t, dest, 'highpass', 4200, 0.9, 0.05, 0.001, 0.09);
-    });
+    const ctx = this.ctx;
+    const dest = this.sfxBus;
+    if (!ctx || !dest) return;
+    const t = ctx.currentTime;
+    this.inSfx = true;
+    this.tone(dest, t, 880, 0.12, 0.05, 'triangle', 0.001, 1479.98, 0.08);
+    this.noiseBurst(t, dest, 'highpass', 4200, 0.9, 0.05, 0.001, 0.09);
+    this.inSfx = false;
   }
 
   /** The boss arrives: a low dissonant swell (the tritone against D). */
   sfxBossArrive(): void {
-    this.sfx((dest, t, ctx) => {
-      const lp = ctx.createBiquadFilter();
-      lp.type = 'lowpass';
-      lp.frequency.setValueAtTime(300, t);
-      lp.frequency.exponentialRampToValueAtTime(1400, t + 1.1);
-      lp.connect(dest);
-      this.tone({ type: 'sawtooth', freq: 73.42, t, atk: 0.5, dec: 1.4, gain: 0.16, dest: lp });
-      this.tone({ type: 'sawtooth', freq: 103.83, t, atk: 0.6, dec: 1.3, gain: 0.12, dest: lp });
-      this.tone({ freq: 36.71, t, atk: 0.3, dec: 1.6, gain: 0.3, dest });
-      this.noiseBurst(t, dest, 'bandpass', 240, 0.8, 0.07, 0.6, 0.9, 900);
-    });
+    const ctx = this.ctx;
+    const dest = this.sfxBus;
+    if (!ctx || !dest) return;
+    const t = ctx.currentTime;
+    this.inSfx = true;
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(300, t);
+    lp.frequency.exponentialRampToValueAtTime(1400, t + 1.1);
+    lp.connect(dest);
+    this.tone(lp, t, 73.42, 1.4, 0.16, 'sawtooth', 0.5);
+    this.tone(lp, t, 103.83, 1.3, 0.12, 'sawtooth', 0.6);
+    this.tone(dest, t, 36.71, 1.6, 0.3, 'sine', 0.3);
+    this.noiseBurst(t, dest, 'bandpass', 240, 0.8, 0.07, 0.6, 0.9, 900);
+    this.inSfx = false;
   }
 
   /** The boss calls a flight of Swarmers. */
   sfxBossSummon(): void {
-    this.sfx((dest, t) => {
-      this.tone({ type: 'sawtooth', freq: 207.65, endFreq: 146.83, sweepSec: 0.22, t, atk: 0.01, dec: 0.3, gain: 0.07, dest });
-      this.tone({ freq: 103.83, endFreq: 73.42, sweepSec: 0.22, t, atk: 0.01, dec: 0.34, gain: 0.14, dest });
-      this.noiseBurst(t, dest, 'bandpass', 1800, 1.4, 0.05, 0.01, 0.2, 500);
-    });
+    const ctx = this.ctx;
+    const dest = this.sfxBus;
+    if (!ctx || !dest) return;
+    const t = ctx.currentTime;
+    this.inSfx = true;
+    this.tone(dest, t, 207.65, 0.3, 0.07, 'sawtooth', 0.01, 146.83, 0.22);
+    this.tone(dest, t, 103.83, 0.34, 0.14, 'sine', 0.01, 73.42, 0.22);
+    this.noiseBurst(t, dest, 'bandpass', 1800, 1.4, 0.05, 0.01, 0.2, 500);
+    this.inSfx = false;
   }
 
   /** The boss breaks: the dissonance resolves into a wide D major. */
   sfxBossDown(): void {
-    this.sfx((dest, t) => {
-      this.tone({ freq: 110, endFreq: 30, sweepSec: 0.5, t, atk: 0.002, dec: 0.9, gain: 0.5, dest });
-      this.noiseBurst(t, dest, 'lowpass', 2400, 0.7, 0.22, 0.004, 0.7, 180);
-      this.noiseBurst(t + 0.05, dest, 'highpass', 5200, 0.6, 0.07, 0.01, 0.9);
-      const chord = [146.83, 220.0, 293.66, 369.99, 440.0, 587.33, 739.99, 880.0, 1174.66];
-      for (let i = 0; i < chord.length; i++) {
-        this.tone({ type: i % 2 === 0 ? 'triangle' : 'sine', freq: chord[i], t: t + 0.12 + i * 0.045, atk: 0.01, dec: 1.6, gain: 0.06, dest });
-      }
-    });
+    const ctx = this.ctx;
+    const dest = this.sfxBus;
+    if (!ctx || !dest) return;
+    const t = ctx.currentTime;
+    this.inSfx = true;
+    this.tone(dest, t, 110, 0.9, 0.5, 'sine', 0.002, 30, 0.5);
+    this.noiseBurst(t, dest, 'lowpass', 2400, 0.7, 0.22, 0.004, 0.7, 180);
+    this.noiseBurst(t + 0.05, dest, 'highpass', 5200, 0.6, 0.07, 0.01, 0.9);
+    for (let i = 0; i < BOSS_DOWN_CHORD.length; i++) {
+      this.tone(dest, t + 0.12 + i * 0.045, BOSS_DOWN_CHORD[i], 1.6, 0.06, i % 2 === 0 ? 'triangle' : 'sine', 0.01);
+    }
+    this.inSfx = false;
   }
 
   sfxCoreHit(): void {
-    this.sfx((dest, t, ctx) => {
-      const lp = ctx.createBiquadFilter();
-      lp.type = 'lowpass';
-      lp.frequency.setValueAtTime(520, t);
-      lp.frequency.exponentialRampToValueAtTime(140, t + 0.4);
-      lp.connect(dest);
-      // A minor-second cluster: the one deliberately sour sound in the game.
-      this.tone({ type: 'sawtooth', freq: 82.41, t, atk: 0.003, dec: 0.46, gain: 0.2, dest: lp });
-      this.tone({ type: 'sawtooth', freq: 87.31, t, atk: 0.003, dec: 0.46, gain: 0.2, dest: lp });
-      this.tone({ freq: 62, endFreq: 34, sweepSec: 0.22, t, atk: 0.002, dec: 0.4, gain: 0.34, dest });
-      this.noiseBurst(t, dest, 'lowpass', 1800, 0.7, 0.16, 0.002, 0.2, 240);
-    });
+    const ctx = this.ctx;
+    const dest = this.sfxBus;
+    if (!ctx || !dest) return;
+    const t = ctx.currentTime;
+    this.inSfx = true;
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(520, t);
+    lp.frequency.exponentialRampToValueAtTime(140, t + 0.4);
+    lp.connect(dest);
+    // A minor-second cluster: the one deliberately sour sound in the game.
+    this.tone(lp, t, 82.41, 0.46, 0.2, 'sawtooth', 0.003);
+    this.tone(lp, t, 87.31, 0.46, 0.2, 'sawtooth', 0.003);
+    this.tone(dest, t, 62, 0.4, 0.34, 'sine', 0.002, 34, 0.22);
+    this.noiseBurst(t, dest, 'lowpass', 1800, 0.7, 0.16, 0.002, 0.2, 240);
+    this.inSfx = false;
   }
 
   sfxCard(): void {
-    this.sfx((dest, t) => {
-      const arp = [293.66, 369.99, 440.0, 587.33, 739.99];
-      for (let i = 0; i < arp.length; i++) {
-        this.tone({ type: 'triangle', freq: arp[i], t: t + i * 0.05, atk: 0.004, dec: 0.4, gain: 0.085, dest });
-      }
-      this.noiseBurst(t, dest, 'highpass', 7000, 0.6, 0.03, 0.01, 0.3);
-    });
+    const ctx = this.ctx;
+    const dest = this.sfxBus;
+    if (!ctx || !dest) return;
+    const t = ctx.currentTime;
+    this.inSfx = true;
+    for (let i = 0; i < CARD_ARP.length; i++) {
+      this.tone(dest, t + i * 0.05, CARD_ARP[i], 0.4, 0.085, 'triangle', 0.004);
+    }
+    this.noiseBurst(t, dest, 'highpass', 7000, 0.6, 0.03, 0.01, 0.3);
+    this.inSfx = false;
   }
 
   sfxWaveClear(): void {
-    this.sfx((dest, t) => {
-      const arp = [293.66, 440.0, 739.99, 880.0, 1174.66];
-      for (let i = 0; i < arp.length; i++) {
-        this.tone({ freq: arp[i], t: t + i * 0.035, atk: 0.008, dec: 0.85, gain: 0.07, dest });
-      }
-    });
+    const ctx = this.ctx;
+    const dest = this.sfxBus;
+    if (!ctx || !dest) return;
+    const t = ctx.currentTime;
+    this.inSfx = true;
+    for (let i = 0; i < CLEAR_ARP.length; i++) {
+      this.tone(dest, t + i * 0.035, CLEAR_ARP[i], 0.85, 0.07, 'sine', 0.008);
+    }
+    this.inSfx = false;
   }
 
   sfxStart(): void {
-    this.sfx((dest, t) => {
-      const notes = [146.83, 220.0, 293.66, 440.0];
-      for (let i = 0; i < notes.length; i++) {
-        this.tone({ freq: notes[i], t: t + i * 0.012, atk: 0.22, dec: 1.1, gain: 0.06, dest });
-      }
-      this.noiseBurst(t, dest, 'bandpass', 500, 0.8, 0.05, 0.25, 0.5, 3600);
-    });
+    const ctx = this.ctx;
+    const dest = this.sfxBus;
+    if (!ctx || !dest) return;
+    const t = ctx.currentTime;
+    this.inSfx = true;
+    for (let i = 0; i < START_NOTES.length; i++) {
+      this.tone(dest, t + i * 0.012, START_NOTES[i], 1.1, 0.06, 'sine', 0.22);
+    }
+    this.noiseBurst(t, dest, 'bandpass', 500, 0.8, 0.05, 0.25, 0.5, 3600);
+    this.inSfx = false;
   }
 
   sfxGameOver(): void {
-    this.sfx((dest, t, ctx) => {
-      const lp = ctx.createBiquadFilter();
-      lp.type = 'lowpass';
-      lp.frequency.setValueAtTime(1500, t);
-      lp.connect(dest);
-      const fall = [587.33, 466.16, 349.23, 293.66, 233.08, 146.83];
-      for (let i = 0; i < fall.length; i++) {
-        this.tone({ type: 'triangle', freq: fall[i], t: t + i * 0.17, atk: 0.01, dec: 1.3, gain: 0.1, dest: lp });
-        this.tone({ freq: fall[i] / 2, t: t + i * 0.17, atk: 0.01, dec: 1.0, gain: 0.06, dest: lp });
-      }
-      this.tone({ freq: 73.42, endFreq: 30, sweepSec: 1.2, t, atk: 0.01, dec: 1.6, gain: 0.3, dest });
-    });
+    const ctx = this.ctx;
+    const dest = this.sfxBus;
+    if (!ctx || !dest) return;
+    const t = ctx.currentTime;
+    this.inSfx = true;
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(1500, t);
+    lp.connect(dest);
+    for (let i = 0; i < GAMEOVER_FALL.length; i++) {
+      this.tone(lp, t + i * 0.17, GAMEOVER_FALL[i], 1.3, 0.1, 'triangle', 0.01);
+      this.tone(lp, t + i * 0.17, GAMEOVER_FALL[i] / 2, 1.0, 0.06, 'sine', 0.01);
+    }
+    this.tone(dest, t, 73.42, 1.6, 0.3, 'sine', 0.01, 30, 1.2);
+    this.inSfx = false;
   }
 }
 
