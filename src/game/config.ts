@@ -347,6 +347,19 @@ export const ARENA = {
   cameraRate: 2.4,
 } as const;
 
+/**
+ * Touch play. A thumb that lands on the left of the screen becomes a stick, drawn under it for as long as
+ * it stays down; anywhere else a drag turns the orbits. A tap, on either side, is the pulse.
+ */
+export const TOUCH = {
+  /** Touches that start left of this share of the width steer the heart. */
+  stickZone: 0.5,
+  /** A thumb this many px from where it landed has not moved yet (so a tap on the stick side is still a tap). */
+  stickDead: 10,
+  /** Full speed at this many px from the centre of the stick. Past it, the centre is dragged along behind the thumb. */
+  stickRadius: 54,
+} as const;
+
 /** Where the noise comes from: one to three sectors of the rim at a time, announced before they open. */
 export const SECTORS = {
   /** Half-width (rad) of a sector on the rim. */

@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { CardDef } from '../game/sim/cards';
 import { LAST_WAVE, stageOf, waveInStage } from '../game/sim/waves';
 import { useGameStore } from '../store';
@@ -18,6 +18,9 @@ const preview = (index: number | null) => gameRef.current?.previewCard(index);
  * stay in view above them: hovering or focusing a card plays its effect on the
  * real 3D scene. The music keeps running underneath (low-passed), so the pick
  * lands back in the groove.
+ *
+ * A finger cannot hover, so a touch takes two taps: the first raises the card and plays its
+ * preview, the second on the same card takes it. Mouse and keys pick at once, as before.
  */
 export function CardOverlay() {
   const phase = useGameStore((s) => s.phase);
@@ -30,7 +33,14 @@ export function CardOverlay() {
   const encore = picksTotal > 1;
   // One redraw per stage.
   const rerolls = useGameStore((s) => s.rerolls);
+  const touch = useGameStore((s) => s.touch);
   const open = phase === 'cards';
+  // Touch: the card raised by a first tap, waiting for the second. The offers themselves are the key,
+  // so a pick or a reroll that deals new cards lowers it.
+  const [armed, setArmed] = useState<{ offers: readonly CardDef[]; index: number } | null>(null);
+  const raised = open && armed && armed.offers === offers ? armed.index : -1;
+  // What kind of pointer pressed the card (a click does not say).
+  const pressedBy = useRef('');
 
   useEffect(() => {
     if (!open || paused) return;
@@ -82,13 +92,26 @@ export function CardOverlay() {
               type="button"
               title={card.desc}
               aria-label={`${i + 1}. ${card.title} — ${card.desc}`}
-              onClick={() => gameRef.current?.pickCard(i)}
+              aria-pressed={touch ? raised === i : undefined}
+              onPointerDown={(e) => {
+                pressedBy.current = e.pointerType;
+              }}
+              onClick={(e) => {
+                // `detail` 0 is a key press: only a finger needs the first tap to look.
+                if (e.detail > 0 && pressedBy.current === 'touch' && raised !== i) {
+                  setArmed({ offers, index: i });
+                  preview(i);
+                  return;
+                }
+                setArmed(null);
+                gameRef.current?.pickCard(i);
+              }}
               onMouseEnter={() => preview(i)}
-              onMouseLeave={() => preview(null)}
+              onMouseLeave={() => preview(raised >= 0 ? raised : null)}
               onFocus={() => preview(i)}
-              onBlur={() => preview(null)}
+              onBlur={() => preview(raised >= 0 && raised !== i ? raised : null)}
               style={{ animationDelay: `${90 + i * 80}ms` }}
-              className={`group pointer-events-auto relative flex min-w-0 flex-1 animate-card-in flex-col items-center rounded-[3px] border border-ink/15 bg-[linear-gradient(170deg,rgba(18,26,62,0.62),rgba(7,10,28,0.88))] px-2 pb-3 pt-4 text-center transition-[transform,border-color,box-shadow] duration-200 hover:-translate-y-1.5 hover:border-current hover:shadow-[0_0_34px_-8px_currentColor] focus-visible:-translate-y-1.5 focus-visible:border-current focus-visible:shadow-[0_0_34px_-8px_currentColor] focus-visible:outline-none sm:max-w-[280px] sm:px-5 sm:pb-4 ${tone(card)}`}
+              className={`group pointer-events-auto relative flex min-w-0 flex-1 animate-card-in flex-col items-center rounded-[3px] border border-ink/15 bg-[linear-gradient(170deg,rgba(18,26,62,0.62),rgba(7,10,28,0.88))] px-2 pb-3 pt-4 text-center transition-[transform,border-color,box-shadow] duration-200 hover:-translate-y-1.5 hover:border-current hover:shadow-[0_0_34px_-8px_currentColor] focus-visible:-translate-y-1.5 focus-visible:border-current focus-visible:shadow-[0_0_34px_-8px_currentColor] focus-visible:outline-none sm:max-w-[280px] sm:px-5 sm:pb-4 ${raised === i ? '-translate-y-1.5 border-current shadow-[0_0_34px_-8px_currentColor]' : ''} ${tone(card)}`}
             >
               <span className="absolute left-2.5 top-2 font-mono text-[10px] text-ink-dim transition-colors group-hover:text-current group-focus-visible:text-current">
                 {i + 1}
@@ -117,7 +140,11 @@ export function CardOverlay() {
         </div>
 
         <div className="flex min-h-9 items-center gap-5">
-          <p className="hud-label hidden sm:block">Hover to preview · Press 1 · 2 · 3</p>
+          {touch ? (
+            <p className={`hud-label ${raised >= 0 ? 'glow text-unison' : ''}`}>{raised >= 0 ? 'Tap again to take it' : 'Tap to preview'}</p>
+          ) : (
+            <p className="hud-label hidden sm:block">Hover to preview · Press 1 · 2 · 3</p>
+          )}
           {rerolls > 0 && (
             <button
               type="button"
@@ -125,7 +152,7 @@ export function CardOverlay() {
               onClick={() => gameRef.current?.rerollCards()}
               className="hud-label pointer-events-auto min-h-9 rounded-full border border-ink/20 pl-[calc(1rem+0.34em)] pr-4 text-ink-soft transition-colors duration-200 hover:border-gold hover:text-gold focus-visible:border-gold focus-visible:text-gold focus-visible:outline-none"
             >
-              Reroll (R)
+              {touch ? 'Reroll' : 'Reroll (R)'}
             </button>
           )}
         </div>

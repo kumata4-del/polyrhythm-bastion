@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { beatBus } from '../game/bus';
-import { BALANCE, STAGES } from '../game/config';
+import { BALANCE, STAGES, TOUCH } from '../game/config';
 import { LAST_WAVE, stageOf, waveInStage } from '../game/sim/waves';
 import { useGameStore } from '../store';
 import { gameRef } from './gameRef';
@@ -12,8 +12,11 @@ function reducedMotion(): boolean {
   return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
-/** Stage / wave, core integrity and score. Text and light only — no panel behind it. */
-function Vitals() {
+/**
+ * Stage / wave, core integrity and score. Text and light only — no panel behind it.
+ * `compact`: on a short screen the cards reach up to where the score sits, so it steps aside for them.
+ */
+function Vitals({ compact }: { compact: boolean }) {
   const wave = useGameStore((s) => s.wave);
   const hp = useGameStore((s) => s.hp);
   const maxHp = useGameStore((s) => s.maxHp);
@@ -25,7 +28,7 @@ function Vitals() {
   const encore = wave > LAST_WAVE;
 
   return (
-    <div className="absolute left-[max(1.5rem,env(safe-area-inset-left))] top-[max(1.25rem,env(safe-area-inset-top))] flex flex-col gap-3.5">
+    <div className="absolute left-[max(1.5rem,env(safe-area-inset-left))] top-[max(1.25rem,env(safe-area-inset-top))] flex flex-col gap-3.5 short:top-[max(0.75rem,env(safe-area-inset-top))] short:origin-top-left short:scale-[0.76]">
       <div>
         <div className="hud-label">{encore ? 'Encore · Wave' : `Stage ${stageOf(wave)} · Wave`}</div>
         <div
@@ -61,7 +64,7 @@ function Vitals() {
         </div>
       </div>
 
-      <div>
+      <div className={compact ? 'short:hidden' : ''}>
         <div className="hud-label">Score</div>
         <div className="glow mt-1 font-mono text-lg leading-none tabular-nums text-ink-soft">
           {String(score).padStart(6, '0')}
@@ -291,6 +294,7 @@ const HINT_MS = 8000;
  */
 function Hint({ live }: { live: boolean }) {
   const id = useGameStore((s) => s.hintId);
+  const touch = useGameStore((s) => s.touch);
   const [shown, setShown] = useState(false);
   useEffect(() => {
     if (!id) return;
@@ -301,12 +305,20 @@ function Hint({ live }: { live: boolean }) {
   if (!id) return null;
   return (
     <p
-      className={`glow-contrast absolute inset-x-0 bottom-[calc(max(1.5rem,env(safe-area-inset-bottom))+7.4rem)] px-6 text-center text-[12px] leading-relaxed tracking-[0.08em] text-ink-soft transition-opacity duration-700 ${
+      className={`glow-contrast absolute inset-x-0 bottom-[calc(max(1.5rem,env(safe-area-inset-bottom))+7.4rem)] px-6 text-center short:bottom-[calc(max(0.6rem,env(safe-area-inset-bottom))+5.4rem)] text-[12px] leading-relaxed tracking-[0.08em] text-ink-soft transition-opacity duration-700 ${
         shown && live ? 'opacity-100 delay-700' : 'opacity-0'
       }`}
       aria-hidden={!(shown && live)}
     >
-      白金のリングがコアの輪に重なる瞬間に <span className="font-mono text-ink">Click</span> / <span className="font-mono text-ink">Space</span> で拍パルス
+      白金のリングがコアの輪に重なる瞬間に{' '}
+      {touch ? (
+        <span className="font-mono text-ink">Tap</span>
+      ) : (
+        <>
+          <span className="font-mono text-ink">Click</span> / <span className="font-mono text-ink">Space</span>
+        </>
+      )}{' '}
+      で拍パルス
     </p>
   );
 }
@@ -316,9 +328,16 @@ const GUIDE: readonly (readonly [string, string])[] = [
   ['Wheel · Q/E', '回転'],
   ['Click · Space', '拍パルス'],
 ];
+/** The same three, for thumbs: the left of the screen steers, the right turns, a tap anywhere is the pulse. */
+const TOUCH_GUIDE: readonly (readonly [string, string])[] = [
+  ['Left · Drag', '移動'],
+  ['Right · Drag', '回転'],
+  ['Tap', '拍パルス'],
+];
 
 /** The three controls, as small as a map legend. */
 function Guide({ hidden }: { hidden: boolean }) {
+  const touch = useGameStore((s) => s.touch);
   return (
     <dl
       aria-label="操作"
@@ -326,13 +345,30 @@ function Guide({ hidden }: { hidden: boolean }) {
         hidden ? 'opacity-0' : 'opacity-100'
       }`}
     >
-      {GUIDE.map(([keys, action]) => (
+      {(touch ? TOUCH_GUIDE : GUIDE).map(([keys, action]) => (
         <div key={keys} className="contents">
           <dt className="font-mono tracking-[0.04em] text-ink-soft">{keys}</dt>
           <dd className="text-ink-dim">{action}</dd>
         </div>
       ))}
     </dl>
+  );
+}
+
+/**
+ * The touch stick: a thin ring where the thumb landed and a point of light under the thumb, there only
+ * while the thumb is down. The game moves both through CSS variables; React never re-renders for it.
+ */
+function TouchStick() {
+  const size = TOUCH.stickRadius * 2;
+  return (
+    <div aria-hidden="true" className="absolute left-0 top-0 opacity-[var(--stick-on,0)] transition-opacity duration-150">
+      <span
+        style={{ width: size, height: size }}
+        className="absolute left-[var(--stick-x,0px)] top-[var(--stick-y,0px)] -translate-x-1/2 -translate-y-1/2 rounded-full border border-ink/25"
+      />
+      <span className="absolute left-[var(--knob-x,0px)] top-[var(--knob-y,0px)] h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-ink-soft/85 shadow-[0_0_12px_var(--color-ink-soft)]" />
+    </div>
   );
 }
 
@@ -344,10 +380,10 @@ export function Hud() {
       className={`pointer-events-none absolute inset-0 transition-opacity duration-700 ${live ? 'opacity-100 delay-500' : 'opacity-0'}`}
       aria-hidden={!live}
     >
-      <Vitals />
+      <Vitals compact={phase === 'cards'} />
       {/* The rhythm cluster: how in-sync the player is, over what the orbits are playing. */}
       <div
-        className={`absolute bottom-[max(1.5rem,env(safe-area-inset-bottom))] left-1/2 flex -translate-x-1/2 flex-col items-center gap-4 transition-opacity duration-300 ${
+        className={`absolute bottom-[max(1.5rem,env(safe-area-inset-bottom))] left-1/2 flex -translate-x-1/2 flex-col items-center gap-4 transition-opacity duration-300 short:bottom-[max(0.6rem,env(safe-area-inset-bottom))] short:origin-bottom short:scale-[0.7] ${
           phase === 'cards' ? 'opacity-0' : 'opacity-100'
         }`}
       >
@@ -356,6 +392,7 @@ export function Hud() {
       </div>
       <Guide hidden={phase !== 'playing'} />
       {live && <Controls />}
+      {phase === 'playing' && <TouchStick />}
       {phase === 'playing' && <BossBar />}
       <Hint live={phase === 'playing'} />
       {phase === 'playing' && <Banner />}

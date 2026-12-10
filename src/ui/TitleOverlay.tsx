@@ -11,6 +11,7 @@ const TONES = ['text-voice-a', 'text-voice-b', 'text-voice-c'] as const;
  */
 export function TitleOverlay() {
   const phase = useGameStore((s) => s.phase);
+  const touch = useGameStore((s) => s.touch);
   const best = useGameStore((s) => s.best);
   const audioOk = useGameStore((s) => s.audioOk);
   // The opening rhythm: the motif under the title shows the one that is chosen.
@@ -37,14 +38,14 @@ export function TitleOverlay() {
         className="absolute inset-0 h-full w-full focus-visible:outline-none"
       />
 
-      <div className="pointer-events-none relative flex h-full flex-col items-center justify-between px-6 py-[max(7vh,2.5rem)] text-center">
+      <div className="pointer-events-none relative flex h-full flex-col items-center justify-between px-6 py-[max(7vh,2.5rem)] text-center short:py-3">
         <div className="flex flex-col items-center">
-          <p className="hud-label animate-rise-in text-ink-soft">3D Music Orbit Defense · Roguelike</p>
-          <h1 className="mt-6 animate-rise-in font-display font-bold uppercase leading-[1.15] text-ink [animation-delay:120ms]">
-            <span className="glow block pl-[0.42em] text-[clamp(20px,4.4vw,54px)] tracking-[0.42em]">Polyrhythm</span>
-            <span className="glow-strong block pl-[0.7em] text-[clamp(20px,4.4vw,54px)] tracking-[0.7em] text-unison">Bastion</span>
+          <p className="hud-label animate-rise-in text-ink-soft short:hidden">3D Music Orbit Defense · Roguelike</p>
+          <h1 className="mt-6 animate-rise-in short:mt-0 font-display font-bold uppercase leading-[1.15] text-ink [animation-delay:120ms]">
+            <span className="glow block pl-[0.42em] text-[clamp(20px,4.4vw,54px)] tracking-[0.42em] short:text-[clamp(18px,3vw,26px)]">Polyrhythm</span>
+            <span className="glow-strong block pl-[0.7em] text-[clamp(20px,4.4vw,54px)] tracking-[0.7em] text-unison short:text-[clamp(18px,3vw,26px)]">Bastion</span>
           </h1>
-          <div className="mt-8 flex animate-rise-in flex-col items-center gap-[11px] [animation-delay:260ms]" aria-hidden="true">
+          <div className="mt-8 flex animate-rise-in flex-col items-center gap-[11px] [animation-delay:260ms] short:mt-3 short:gap-[8px]" aria-hidden="true">
             {beats.map((n, v) => (
               <div key={v} className={`relative flex w-52 justify-between ${TONES[v]} ${n === 0 ? 'opacity-40' : ''} before:absolute before:inset-x-0 before:top-1/2 before:h-px before:bg-current before:opacity-25`}>
                 {Array.from({ length: n + 1 }, (_, i) => (
@@ -53,27 +54,27 @@ export function TitleOverlay() {
               </div>
             ))}
           </div>
-          <RhythmPicker disabled={!open} className="mt-5 animate-rise-in [animation-delay:340ms]" />
+          <RhythmPicker disabled={!open} className="mt-5 animate-rise-in [animation-delay:340ms] short:mt-1" />
         </div>
 
-        <div className="flex flex-col items-center gap-7">
+        <div className="flex flex-col items-center gap-7 short:gap-2.5">
           {audioOk ? (
             <p className="glow animate-cta pl-[0.5em] font-display text-[clamp(11px,1.5vw,15px)] font-bold uppercase tracking-[0.5em] text-ink">
-              Click to start audio &amp; play
+              {touch ? 'Tap' : 'Click'} to start audio &amp; play
             </p>
           ) : (
             <p className="text-sm text-noise">この環境では WebAudio が利用できないため、開始できません。</p>
           )}
-          <dl className="grid grid-cols-[auto_auto] items-baseline gap-x-5 gap-y-2 text-left text-[12px] text-ink-soft/85">
-            <dt className="hud-label text-ink-soft">WASD / Arrow keys</dt>
+          <dl className="grid grid-cols-[auto_auto] items-baseline gap-x-5 gap-y-2 text-left text-[12px] text-ink-soft/85 short:gap-y-1 short:text-[11px]">
+            <dt className="hud-label text-ink-soft">{touch ? 'Left side · Drag' : 'WASD / Arrow keys'}</dt>
             <dd>コアと軌道を動かし、襲来方向から距離を取る</dd>
-            <dt className="hud-label text-ink-soft">Wheel / Q · E / Drag</dt>
+            <dt className="hud-label text-ink-soft">{touch ? 'Right side · Drag' : 'Wheel / Q · E / Drag'}</dt>
             <dd>軌道を回し、ノードを敵の群れへ向ける</dd>
-            <dt className="hud-label text-ink-soft">Click / Space</dt>
+            <dt className="hud-label text-ink-soft">{touch ? 'Tap' : 'Click / Space'}</dt>
             <dd>白金の共鳴ノードに合わせて拍パルス — JUST ほど波が大きく、続けると倍率 ×2.0 まで</dd>
           </dl>
           {best > 0 && (
-            <p className="hud-label">
+            <p className="hud-label short:hidden">
               Best <span className="ml-2 font-mono text-[12px] tracking-[0.1em] text-ink-soft">{String(best).padStart(6, '0')}</span>
             </p>
           )}

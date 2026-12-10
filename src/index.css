@@ -1,5 +1,8 @@
 @import 'tailwindcss';
 
+/* A phone held sideways: plenty of width, very little height. The HUD and the overlays close up for it. */
+@custom-variant short (@media (max-height: 480px));
+
 @theme {
   --color-void: #070b1e;
   --color-voice-a: #ffa630;
@@ -212,6 +215,9 @@
     -webkit-user-select: none;
     overscroll-behavior: none;
     -webkit-tap-highlight-color: transparent;
+    /* A phone must not pan, pinch or double-tap-zoom the page out from under the thumbs, nor pop a menu on a long press. */
+    touch-action: none;
+    -webkit-touch-callout: none;
   }
   button {
     cursor: pointer;

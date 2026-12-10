@@ -1,8 +1,8 @@
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
-import { BALANCE, INITIAL_VOICES, KIND, MAX_BEATS, SPLITTER } from '../src/game/config';
+import { ARENA, BALANCE, INITIAL_VOICES, KIND, MAX_BEATS, SPLITTER, TOUCH } from '../src/game/config';
 import { cardPool, initialStats } from '../src/game/sim/cards';
-import { clampFreeBeats, freeVoices } from '../src/game/sim/rules';
+import { clampFreeBeats, freeVoices, moveStep, stickFollow, stickInput, type CoreMotion } from '../src/game/sim/rules';
 import { expectOfferable } from './checks';
 import { armorDamage, burstCharge, comboMult, isJust, judgePulse, miteShielded, nextCombo, nextStreak, pulseCooldown, type Judgement } from '../src/game/sim/rules';
 import { voicesArb } from './support';
@@ -244,5 +244,95 @@ describe('Free mode', () => {
         for (const w of pool) expectOfferable(w.card, ctx);
       }),
     );
+  });
+});
+
+describe('touch stick', () => {
+  const px = fc.double({ min: -400, max: 400, noNaN: true });
+
+  it('asks for a heading no longer than 1, along the thumb, and nothing inside the dead zone', () => {
+    fc.assert(
+      fc.property(px, px, (dx, dy) => {
+        const v = stickInput(dx, dy, { x: 0, y: 0 });
+        const len = Math.hypot(dx, dy);
+        const push = Math.hypot(v.x, v.y);
+        expect(push).toBeLessThanOrEqual(1 + 1e-9);
+        if (len <= TOUCH.stickDead) {
+          expect(push).toBe(0);
+        } else {
+          expect(push).toBeGreaterThan(0);
+          // Same heading as the thumb: no sideways part, and not backwards.
+          expect(Math.abs(v.x * dy - v.y * dx)).toBeLessThan(1e-6 * (1 + len));
+          expect(v.x * dx + v.y * dy).toBeGreaterThan(0);
+        }
+        if (len >= TOUCH.stickRadius) expect(push).toBeCloseTo(1, 9);
+      }),
+    );
+  });
+
+  it('pushes harder the further the thumb goes, never less', () => {
+    fc.assert(
+      fc.property(fc.double({ min: 0, max: Math.PI * 2, noNaN: true }), fc.double({ min: 0, max: 300, noNaN: true }), fc.double({ min: 0, max: 300, noNaN: true }), (angle, a, b) => {
+        const near = Math.min(a, b);
+        const far = Math.max(a, b);
+        const at = (d: number) => {
+          const v = stickInput(Math.cos(angle) * d, Math.sin(angle) * d, { x: 0, y: 0 });
+          return Math.hypot(v.x, v.y);
+        };
+        expect(at(far)).toBeGreaterThanOrEqual(at(near) - 1e-9);
+      }),
+    );
+  });
+
+  it('keeps its centre within reach of the thumb, and still while the thumb is inside the rim', () => {
+    fc.assert(
+      fc.property(px, px, px, px, (ox, oy, x, y) => {
+        const c = stickFollow(ox, oy, x, y, { x: 0, y: 0 });
+        const before = Math.hypot(x - ox, y - oy);
+        expect(Math.hypot(x - c.x, y - c.y)).toBeLessThanOrEqual(TOUCH.stickRadius + 1e-6);
+        if (before <= TOUCH.stickRadius) {
+          expect(c.x).toBe(ox);
+          expect(c.y).toBe(oy);
+        } else {
+          // Dragged straight toward the thumb, exactly far enough to put it back on the rim.
+          expect(Math.hypot(c.x - ox, c.y - oy)).toBeCloseTo(before - TOUCH.stickRadius, 6);
+          // After following, the stick is at full push.
+          const v = stickInput(x - c.x, y - c.y, { x: 0, y: 0 });
+          expect(Math.hypot(v.x, v.y)).toBeCloseTo(1, 6);
+        }
+      }),
+    );
+  });
+
+  it('never walks the heart faster than the keys do, and a half-pushed stick settles at half speed', () => {
+    const input = fc.double({ min: -2, max: 2, noNaN: true });
+    fc.assert(
+      fc.property(fc.array(fc.record({ ix: input, iz: input, dt: fc.double({ min: 0.001, max: 0.05, noNaN: true }) }), { minLength: 1, maxLength: 120 }), (frames) => {
+        const m: CoreMotion = { x: 0, z: 0, vx: 0, vz: 0 };
+        for (const f of frames) {
+          moveStep(m, f.ix, f.iz, f.dt);
+          expect(Math.hypot(m.vx, m.vz)).toBeLessThanOrEqual(ARENA.moveSpeed + 1e-9);
+          expect(Math.hypot(m.x, m.z)).toBeLessThanOrEqual(ARENA.moveRadius + 1e-9);
+        }
+      }),
+    );
+    fc.assert(
+      fc.property(fc.double({ min: 0, max: Math.PI * 2, noNaN: true }), fc.double({ min: 0.05, max: 1, noNaN: true }), (angle, push) => {
+        const m: CoreMotion = { x: 0, z: 0, vx: 0, vz: 0 };
+        // Long enough to settle, short enough to stay clear of the limit of its room.
+        for (let i = 0; i < 40; i++) moveStep(m, Math.cos(angle) * push, Math.sin(angle) * push, 1 / 60);
+        expect(Math.hypot(m.vx, m.vz)).toBeCloseTo(ARENA.moveSpeed * push, 1);
+      }),
+    );
+  });
+
+  it('leaves the keys exactly as they were: any key combination travels at full speed', () => {
+    for (const ix of [-1, 0, 1]) {
+      for (const iz of [-1, 0, 1]) {
+        const m: CoreMotion = { x: 0, z: 0, vx: 0, vz: 0 };
+        for (let i = 0; i < 40; i++) moveStep(m, ix, iz, 1 / 60);
+        expect(Math.hypot(m.vx, m.vz)).toBeCloseTo(ix === 0 && iz === 0 ? 0 : ARENA.moveSpeed, 1);
+      }
+    }
   });
 });

@@ -149,6 +149,15 @@ export class AudioEngine {
       window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!Ctor) return false;
 
+    // iOS: a page's WebAudio follows the ringer switch unless it says it is playing media. Without this
+    // a phone on silent shows the whole game with no beat to hear.
+    try {
+      const session = (navigator as unknown as { audioSession?: { type: string } }).audioSession;
+      if (session) session.type = 'playback';
+    } catch {
+      // Not there, or not allowed: the game still runs, with the ringer switch in charge.
+    }
+
     const ctx = new Ctor();
     const master = ctx.createGain();
     master.gain.value = this.muted ? 0 : MASTER_GAIN;

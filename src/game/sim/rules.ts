@@ -1,4 +1,4 @@
-import { ARENA, BALANCE, BOSS, HAZARD, INITIAL_VOICES, KIND, KNOCK, MAX_BEATS, SECTORS, SIPHON, SPLITTER, TIMING_GUIDE, TWO_PI, type VoiceCfg } from '../config';
+import { ARENA, BALANCE, BOSS, HAZARD, INITIAL_VOICES, KIND, KNOCK, MAX_BEATS, SECTORS, SIPHON, SPLITTER, TIMING_GUIDE, TOUCH, TWO_PI, type VoiceCfg } from '../config';
 
 /**
  * The rules of the manual pulse, the Coincidence Burst and the small numeric decisions
@@ -119,8 +119,10 @@ export interface CoreMotion {
 }
 
 /**
- * One frame of the heart's movement: it eases toward travel speed along the input (ix, iz
- * each -1, 0 or 1), and slides along the limit of its room instead of leaving it.
+ * One frame of the heart's movement: it eases toward travel speed along the input, and slides along
+ * the limit of its room instead of leaving it. Keys give ix, iz of -1, 0 or 1 and always travel at
+ * full speed; the touch stick gives anything in between, and a half-pushed stick walks at half speed.
+ * No input, however long, asks for more than `moveSpeed`.
  */
 export function moveStep(m: CoreMotion, ix: number, iz: number, dt: number): void {
   if (!(dt > 0)) {
@@ -130,8 +132,9 @@ export function moveStep(m: CoreMotion, ix: number, iz: number, dt: number): voi
   }
   const len = Math.hypot(ix, iz);
   const k = 1 - Math.exp(-dt * ARENA.moveResponse);
-  m.vx += ((len > 0 ? (ix / len) * ARENA.moveSpeed : 0) - m.vx) * k;
-  m.vz += ((len > 0 ? (iz / len) * ARENA.moveSpeed : 0) - m.vz) * k;
+  const speed = len > 0 ? (ARENA.moveSpeed * Math.min(1, len)) / len : 0;
+  m.vx += (ix * speed - m.vx) * k;
+  m.vz += (iz * speed - m.vz) * k;
   m.x += m.vx * dt;
   m.z += m.vz * dt;
   const r = Math.hypot(m.x, m.z);
@@ -163,6 +166,50 @@ export function beatStep(m: CoreMotion, ix: number, iz: number): boolean {
   m.vx = dx * speed;
   m.vz = dz * speed;
   return true;
+}
+
+/** What the touch stick asks of the heart: a heading whose length is how hard it is pushed, 0 … 1. */
+export interface StickInput {
+  x: number;
+  y: number;
+}
+
+/**
+ * The touch stick: the thumb's offset from the stick's centre (px) as a move input. Nothing inside
+ * the dead zone, full push at `stickRadius` and beyond, a straight ramp between — so the heart never
+ * starts with a jolt, and the heading is always the thumb's.
+ */
+export function stickInput(dx: number, dy: number, out: StickInput): StickInput {
+  const len = Math.hypot(dx, dy);
+  if (!(len > TOUCH.stickDead)) {
+    out.x = 0;
+    out.y = 0;
+    return out;
+  }
+  const push = Math.min(1, (len - TOUCH.stickDead) / (TOUCH.stickRadius - TOUCH.stickDead));
+  out.x = (dx / len) * push;
+  out.y = (dy / len) * push;
+  return out;
+}
+
+/**
+ * Where the stick's centre goes when the thumb runs past its rim: dragged straight along behind it,
+ * so the thumb is never more than `stickRadius` from the centre and turning back answers at once.
+ * Returns the new centre coordinate for one axis pair via `out` (x, y).
+ */
+export function stickFollow(ox: number, oy: number, x: number, y: number, out: StickInput): StickInput {
+  const dx = x - ox;
+  const dy = y - oy;
+  const len = Math.hypot(dx, dy);
+  if (len > TOUCH.stickRadius) {
+    const k = (len - TOUCH.stickRadius) / len;
+    out.x = ox + dx * k;
+    out.y = oy + dy * k;
+  } else {
+    out.x = ox;
+    out.y = oy;
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------

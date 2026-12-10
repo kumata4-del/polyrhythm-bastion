@@ -26,6 +26,7 @@ import {
   SIPHON,
   SPLITTER,
   STAGES,
+  TOUCH,
   type EnemyKind,
   type VoiceCfg,
 } from './config';
@@ -105,6 +106,8 @@ import {
   nextCombo,
   nextStreak,
   pulseCooldown,
+  stickFollow,
+  stickInput,
   telegraphSlot,
   type CoreMotion,
   type HazardSpot,
@@ -238,6 +241,23 @@ interface DragState {
   downAudio: number;
 }
 
+/** The touch stick: one thumb on the left of the screen, steering the heart for as long as it stays down. */
+interface StickState {
+  id: number;
+  /** The canvas's corner on the page when the thumb landed (read once, not on every move). */
+  left: number;
+  top: number;
+  /** Centre of the stick and the thumb, in px from that corner. */
+  ox: number;
+  oy: number;
+  x: number;
+  y: number;
+  /** The furthest the thumb has been from where it landed: a touch that never left the dead zone is a tap. */
+  far: number;
+  downMs: number;
+  downAudio: number;
+}
+
 interface BossSlot {
   enemy: Enemy | null;
   uid: number;
@@ -288,6 +308,14 @@ export class Game {
   private moveDown = false;
   private moveLeft = false;
   private moveRight = false;
+  /** Touch: the thumb steering the heart, what it asks for, and the last pointer's kind (the HUD words its hints by it). */
+  private stick: StickState | null = null;
+  private readonly stickVec = { x: 0, y: 0 };
+  private readonly stickAt = { x: 0, y: 0 };
+  private touch = false;
+  /** This frame's move input, keys and stick together (x = right, z = toward the camera). */
+  private inX = 0;
+  private inZ = 0;
 
   /** Scheduled resonance-node crossings, consumed with an O(1) head cursor when the audio clock reaches them. */
   private readonly resTimes: number[] = [];
@@ -522,7 +550,10 @@ export class Game {
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('keyup', this.onKeyUp);
     window.addEventListener('blur', this.onBlur);
+    // Capture phase: the title and the pause veil sit over the canvas, and their taps count too.
+    window.addEventListener('pointerdown', this.onAnyPointer, true);
     document.addEventListener('visibilitychange', this.onVisibility);
+    this.touch = useGameStore.getState().touch;
 
     this.raf = requestAnimationFrame(this.frame);
   }
@@ -842,6 +873,8 @@ export class Game {
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);
     window.removeEventListener('blur', this.onBlur);
+    window.removeEventListener('pointerdown', this.onAnyPointer, true);
+    this.dropStick();
     document.removeEventListener('visibilitychange', this.onVisibility);
     this.audio.dispose();
     this.env.dispose();
@@ -864,9 +897,78 @@ export class Game {
   // Input
   // ---------------------------------------------------------------------------
 
+  /** Mouse or finger? Whichever touched the page last decides how the HUD words its hints. */
+  private readonly onAnyPointer = (e: PointerEvent): void => {
+    const touch = e.pointerType !== 'mouse';
+    if (touch === this.touch) return;
+    this.touch = touch;
+    useGameStore.setState({ touch });
+  };
+
+  /**
+   * Touch: a thumb landing on the left of the screen takes the stick (one at a time, and only while
+   * the heart can move). Every other touch falls through to the drag below: turn, or tap for the pulse.
+   */
+  private takeStick(e: PointerEvent): boolean {
+    if (e.pointerType === 'mouse' || this.stick || this.phase !== 'playing' || this.paused) return false;
+    const rect = this.stage.canvas.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    if (x >= rect.width * TOUCH.stickZone) return false;
+    const y = e.clientY - rect.top;
+    this.stick = { id: e.pointerId, left: rect.left, top: rect.top, ox: x, oy: y, x, y, far: 0, downMs: performance.now(), downAudio: this.audio.now() };
+    this.stickVec.x = 0;
+    this.stickVec.y = 0;
+    this.stage.canvas.setPointerCapture(e.pointerId);
+    this.drawStick();
+    return true;
+  }
+
+  private moveStick(e: PointerEvent): void {
+    const s = this.stick;
+    if (!s) return;
+    s.x = e.clientX - s.left;
+    s.y = e.clientY - s.top;
+    s.far = Math.max(s.far, Math.hypot(s.x - s.ox, s.y - s.oy));
+    stickFollow(s.ox, s.oy, s.x, s.y, this.stickAt);
+    s.ox = this.stickAt.x;
+    s.oy = this.stickAt.y;
+    stickInput(s.x - s.ox, s.y - s.oy, this.stickVec);
+    this.drawStick();
+  }
+
+  /**
+   * The stick is drawn by the HUD (a thin ring and a point of light) from these variables. They change
+   * on pointer events only — never per frame — and `--stick-on` is all that shows or hides it.
+   */
+  private drawStick(): void {
+    const style = document.documentElement.style;
+    const s = this.stick;
+    if (!s) {
+      style.setProperty('--stick-on', '0');
+      return;
+    }
+    style.setProperty('--stick-x', `${Math.round(s.ox)}px`);
+    style.setProperty('--stick-y', `${Math.round(s.oy)}px`);
+    style.setProperty('--knob-x', `${Math.round(s.x)}px`);
+    style.setProperty('--knob-y', `${Math.round(s.y)}px`);
+    style.setProperty('--stick-on', '1');
+  }
+
+  /** Let go of the stick, whatever the thumb is doing: the heart stops being steered and the ring goes out. */
+  private dropStick(): void {
+    const s = this.stick;
+    if (!s) return;
+    this.stick = null;
+    this.stickVec.x = 0;
+    this.stickVec.y = 0;
+    if (this.stage.canvas.hasPointerCapture(s.id)) this.stage.canvas.releasePointerCapture(s.id);
+    this.drawStick();
+  }
+
   private readonly onPointerDown = (e: PointerEvent): void => {
     const right = e.pointerType === 'mouse' && e.button === 2;
     if (e.pointerType === 'mouse' && e.button !== 0 && !right) return;
+    if (this.takeStick(e)) return;
     if (this.drag) return;
     this.drag = {
       id: e.pointerId,
@@ -882,6 +984,10 @@ export class Game {
   };
 
   private readonly onPointerMove = (e: PointerEvent): void => {
+    if (this.stick && this.stick.id === e.pointerId) {
+      this.moveStick(e);
+      return;
+    }
     const d = this.drag;
     if (!d || d.id !== e.pointerId) return;
     const dx = e.clientX - d.lastX;
@@ -892,6 +998,13 @@ export class Game {
   };
 
   private readonly onPointerUp = (e: PointerEvent): void => {
+    const s = this.stick;
+    if (s && s.id === e.pointerId) {
+      this.dropStick();
+      // A thumb that came down and went up without going anywhere was a tap: the pulse, judged at the press.
+      if (s.far <= TOUCH.stickDead && performance.now() - s.downMs < CLICK_MAX_MS) this.pulse(s.downAudio);
+      return;
+    }
     const d = this.drag;
     if (!d || d.id !== e.pointerId) return;
     this.drag = null;
@@ -901,6 +1014,7 @@ export class Game {
   };
 
   private readonly onPointerCancel = (e: PointerEvent): void => {
+    if (this.stick && this.stick.id === e.pointerId) this.dropStick();
     if (this.drag && this.drag.id === e.pointerId) this.drag = null;
   };
 
@@ -952,6 +1066,13 @@ export class Game {
     this.moveRight = false;
     this.turnLeft = false;
     this.turnRight = false;
+    this.dropStick();
+  }
+
+  /** This frame's move input: the keys, plus the stick when a thumb is on it. */
+  private readMove(): void {
+    this.inX = (this.moveRight ? 1 : 0) - (this.moveLeft ? 1 : 0) + this.stickVec.x;
+    this.inZ = (this.moveDown ? 1 : 0) - (this.moveUp ? 1 : 0) + this.stickVec.y;
   }
 
   private readonly onKeyDown = (e: KeyboardEvent): void => {
@@ -1062,14 +1183,15 @@ export class Game {
   };
 
   /**
-   * Move the heart (WASD / arrows) and carry everything it owns along. Motion
+   * Move the heart (WASD / arrows / the touch stick) and carry everything it owns along. Motion
    * is plain rAF-dt simulation: nothing rhythmic depends on where the heart is.
    */
   private moveCore(dt: number): void {
     const core = this.core;
-    const ix = (this.moveRight ? 1 : 0) - (this.moveLeft ? 1 : 0);
-    const iz = (this.moveDown ? 1 : 0) - (this.moveUp ? 1 : 0);
-    moveStep(this.motion, ix, iz, dt);
+    // The stick belongs to play: a pause, the cards or the end of the run take the thumb off it.
+    if (this.stick && (this.phase !== 'playing' || this.paused)) this.dropStick();
+    this.readMove();
+    moveStep(this.motion, this.inX, this.inZ, dt);
     core.x = this.motion.x;
     core.z = this.motion.z;
 
@@ -1662,9 +1784,8 @@ export class Game {
           if (wp) this.fireNode(v, wp, false, this.stats, false, false, P.superVolleyMult, this.streak, true);
         }
       }
-      const ix = (this.moveRight ? 1 : 0) - (this.moveLeft ? 1 : 0);
-      const iz = (this.moveDown ? 1 : 0) - (this.moveUp ? 1 : 0);
-      if (beatStep(this.motion, ix, iz)) {
+      this.readMove();
+      if (beatStep(this.motion, this.inX, this.inZ)) {
         this.audio.sfxStep();
         this.vB.set(-this.motion.vx * 0.3, 0.2, -this.motion.vz * 0.3);
         this.fx.burst(this.core, 4, COLORS.resonance, 0.8, 2.4, 0.7, this.vB);

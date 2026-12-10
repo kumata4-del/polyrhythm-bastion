@@ -81,6 +81,8 @@ export interface GameStore {
   summary: RunSummary | null;
   /** Bumped once, on the first run, to show the one-line how-to. 0 = never shown. */
   hintId: number;
+  /** The last pointer on the page was a finger, not a mouse: hints name taps and drags instead of keys. */
+  touch: boolean;
   /** Card preview: how many core HP pips the hovered card would restore. */
   healPreview: number;
   /** Card preview: pips the hovered card would add to the maximum. */
@@ -210,6 +212,7 @@ export const useGameStore = create<GameStore>(() => ({
   audioOffsetMs: loadInt(AUDIO_OFFSET_KEY, -100, 100, 0),
   summary: null,
   hintId: 0,
+  touch: typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches,
   healPreview: 0,
   maxHpPreview: 0,
   hurtId: 0,
